@@ -23,6 +23,9 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import gspread
+import requests
+from gspread.exceptions import APIError
+from gspread.http_client import HTTPClient
 from google.oauth2 import service_account
 
 from config import (
@@ -78,14 +81,49 @@ def to_number(val: Any) -> Optional[float]:
         return None
 
 
+def gh_annotation(level: str, title: str, text: str) -> None:
+    """Shows a notice / warning / error box on the GitHub run page (no-op outside GitHub)."""
+    if os.getenv("GITHUB_ACTIONS"):
+        print(f"::{level} title={title}::{text}", flush=True)
+
+
+class RetryingHTTPClient(HTTPClient):
+    """
+    Retries a Google Sheets request that was refused for quota ('429 Quota exceeded': the
+    service account may make only 60 write requests per minute, shared by every job using it),
+    timed out, failed with a server error (5xx) or lost its connection - a few times, with
+    growing pauses, then gives up. (gspread's own BackOffHTTPClient never stops retrying a
+    request that keeps failing, so a job would hang until its timeout.)
+    """
+    PAUSES = (5, 15, 30, 60, 65)        # seconds, ~3 minutes in all
+
+    def request(self, *args: Any, **kwargs: Any):
+        for attempt, pause in enumerate(self.PAUSES + (None,), start=1):
+            try:
+                return super().request(*args, **kwargs)
+            except APIError as e:
+                if pause is None or not (e.code in (408, 429) or e.code >= 500):
+                    raise
+                why = f"HTTP {e.code}"
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                if pause is None:
+                    raise
+                why = type(e).__name__
+            logger.warning(f"Google Sheets request failed ({why}); retry {attempt}/{len(self.PAUSES)} in {pause}s...")
+            time.sleep(pause)
+
+
 def get_gspread_client() -> Optional[gspread.Client]:
-    """Authenticates gspread client using Service Account JSON (Env var or local file)"""
+    """
+    Authenticates gspread client using Service Account JSON (Env var or local file).
+    Requests refused for quota / server errors are retried (see RetryingHTTPClient).
+    """
     env_json = os.getenv("GDRIVE_SERVICE_ACCOUNT_JSON")
     if env_json:
         try:
             info = json.loads(env_json)
             creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
-            return gspread.authorize(creds)
+            return gspread.authorize(creds, http_client=RetryingHTTPClient)
         except Exception as e:
             logger.error(f"Failed to parse credentials from GDRIVE_SERVICE_ACCOUNT_JSON: {e}")
 
@@ -93,7 +131,7 @@ def get_gspread_client() -> Optional[gspread.Client]:
     if os.path.exists(file_path):
         try:
             creds = service_account.Credentials.from_service_account_file(file_path, scopes=SCOPES)
-            return gspread.authorize(creds)
+            return gspread.authorize(creds, http_client=RetryingHTTPClient)
         except Exception as e:
             logger.error(f"Failed to load credentials from file {file_path}: {e}")
 
@@ -110,6 +148,7 @@ class GoogleSheetPriceTrackerBrain:
         self.client = get_gspread_client()
         self.fk_scraper = FlipkartScraper()
         self.channel_failed = False     # True when a whole channel could not be fetched
+        self.write_failed = False       # True when today's block could not be written / verified
         self.amz_scraper = AmazonScraper()
 
     def run_sheet(self, sh, ws, test_limit: Optional[int] = None):
@@ -255,6 +294,9 @@ class GoogleSheetPriceTrackerBrain:
 
         cells_to_update = []
         today_prices = {}       # row -> price fetched today (numbers only, no OOS)
+        filled_rows = []        # rows that get a Price or 'OOS' today (checked after the write)
+        not_fetched = {}        # row -> (channel, reason) for products that could not be read
+        oos_count = 0
         processed_count = 0
         success_count = 0
         fail_count = 0
@@ -315,17 +357,26 @@ class GoogleSheetPriceTrackerBrain:
             logger.info(f"[{ws.title}][{processed_count}] Row {r} | {channel.capitalize()} | Model: {model}")
 
             scraped = None
+            ch_lower = channel.lower()
+            ch_name = ("Flipkart" if "flipkart" in ch_lower or "flipkart" in link
+                       else "Amazon" if "amazon" in ch_lower or "amazon" in link else channel or "?")
             try:
-                ch_lower = channel.lower()
-                if "flipkart" in ch_lower or "flipkart" in link:
+                if ch_name == "Flipkart":
                     scraped = self.fk_scraper.scrape(link, model=model)
-                elif "amazon" in ch_lower or "amazon" in link:
+                elif ch_name == "Amazon":
                     scraped = self.amz_scraper.scrape(link, model=model)
+                else:
+                    scraped = ProductScrapedData(model=model, url=link, in_stock=False, fetch_error=True,
+                                                 error_msg=f"unknown channel '{channel}'")
             except Exception as e:
                 logger.error(f"  Scrape error on row {r}: {e}")
+                # an error in our own code is not an out-of-stock product
+                scraped = ProductScrapedData(model=model, url=link, in_stock=False, fetch_error=True,
+                                             error_msg=f"scrape error ({type(e).__name__})")
 
             if scraped and isinstance(scraped.price, int):
                 today_prices[r] = scraped.price
+                filled_rows.append(r)
                 cells_to_update.extend([
                     gspread.Cell(r, col_price, scraped.price),
                     gspread.Cell(r, col_bank, scraped.bank_offer if scraped.bank_offer else ""),
@@ -355,8 +406,11 @@ class GoogleSheetPriceTrackerBrain:
                     gspread.Cell(r, col_rc, scraped.rating_count if scraped.rating_count else ""),
                 ])
                 logger.warning(f"  [FETCH ERROR] {scraped.error_msg} - price left blank")
+                not_fetched[r] = (ch_name, scraped.error_msg or "unknown error")
                 fail_count += 1
             elif scraped and (scraped.price == "OOS" or not scraped.in_stock):
+                filled_rows.append(r)
+                oos_count += 1
                 cells_to_update.extend([
                     gspread.Cell(r, col_price, "OOS"),
                     gspread.Cell(r, col_bank, ""),
@@ -373,27 +427,46 @@ class GoogleSheetPriceTrackerBrain:
                     gspread.Cell(r, col_bank, ""),
                     gspread.Cell(r, col_coupon, 0),
                     gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, scraped.rating if scraped else ""),
-                    gspread.Cell(r, col_rc, scraped.rating_count if scraped else ""),
+                    gspread.Cell(r, col_rating, scraped.rating if scraped and scraped.rating else ""),
+                    gspread.Cell(r, col_rc, scraped.rating_count if scraped and scraped.rating_count else ""),
                 ])
+                filled_rows.append(r)
+                oos_count += 1
                 fail_count += 1
 
-            # Batch write to Google Sheet every 10 products
-            if len(cells_to_update) >= 30:
-                try:
-                    ws.update_cells(cells_to_update, value_input_option="USER_ENTERED")
-                    cells_to_update = []
-                    logger.info(f"  [{ws.title}][SYNC] Batch saved to Google Sheet.")
-                except Exception as e:
-                    logger.warning(f"  Batch save warning: {e}")
-
-        # Final batch update
+        # Write the whole block in one request. All products are fetched before the loop, so
+        # the loop takes well under a second: writing every 5 rows (as before) fired ~85 write
+        # requests within a minute, above Google's limit of 60 per minute, and every row after
+        # that point stayed empty while the run still ended green.
+        write_ok = True
         if cells_to_update:
             try:
                 ws.update_cells(cells_to_update, value_input_option="USER_ENTERED")
-                logger.info(f"  [{ws.title}][SYNC] Final batch saved to Google Sheet.")
+                logger.info(f"  [{ws.title}][SYNC] Saved {len(cells_to_update)} cells to Google Sheet.")
             except Exception as e:
-                logger.error(f"  Final save error: {e}")
+                write_ok = False
+                self.write_failed = True
+                logger.error(f"  [{ws.title}] Could not write today's block: {e}")
+                gh_annotation("error", "Sheet write failed",
+                              f"[{ws.title}] Could not write today's block ({self.date_header}) to the "
+                              f"sheet: {type(e).__name__}. Re-run the workflow.")
+
+        # Products that could not be read keep a blank Price; a note on the cell says why.
+        if write_ok:
+            try:
+                self._mark_not_fetched(sh, ws, col_price, last_data_row, not_fetched)
+            except Exception as e:
+                logger.warning(f"Note on marking not-fetched products: {e}")
+
+        # Read the Price column back: every row that got a price or 'OOS' must show it now.
+        missing: List[int] = []
+        if write_ok and filled_rows:
+            try:
+                missing = self._missing_in_sheet(ws, col_price, filled_rows, last_data_row)
+            except Exception as e:
+                logger.warning(f"Could not read the sheet back to check the write: {e}")
+            if missing:
+                self.write_failed = True
 
         # Highlight today's Price cells against the previous day's Price column
         try:
@@ -408,8 +481,57 @@ class GoogleSheetPriceTrackerBrain:
         logger.info(f"  Successful: {success_count} | OOS/Failed: {fail_count}")
         logger.info(f"  Elapsed: {elapsed:.1f}s ({elapsed/60:.1f} mins)")
         logger.info("=" * 60)
+
+        # One summary box on the run page (counts only, no prices)
+        if write_ok:
+            by_channel: Dict[str, int] = {}
+            for ch_name, _ in not_fetched.values():
+                by_channel[ch_name] = by_channel.get(ch_name, 0) + 1
+            nf_text = (f"{len(not_fetched)} not fetched (" +
+                       ", ".join(f"{k} {v}" for k, v in sorted(by_channel.items())) +
+                       "; Price left blank with a note on the cell)") if not_fetched else "0 not fetched"
+            check = (f"Read back from the sheet: {len(filled_rows) - len(missing)} of {len(filled_rows)} "
+                     f"Price/OOS cells present" + (f", MISSING rows {missing[:20]}" if missing else "") + ".")
+            summary = (f"[{ws.title}] {self.date_header}: {processed_count} rows with a product link - "
+                       f"{success_count} prices, {oos_count} OOS, {nf_text}. {check}")
+            logger.info(summary)
+            level = "error" if missing else ("warning" if not_fetched else "notice")
+            gh_annotation(level, "Sheet update", summary)
+
         if flipkart_links and report_flipkart_failures(self.fk_scraper, flipkart_links, ws.title):
             self.channel_failed = True
+
+    def _mark_not_fetched(self, sh, ws, col: int, last_row: int, not_fetched: Dict[int, Any]) -> None:
+        """
+        Clears old notes in today's Price column and puts a note on the Price cell of every
+        product that could not be read, saying why (the cell itself stays blank).
+        """
+        def rng(first: int, last: int) -> Dict[str, int]:
+            return {"sheetId": ws.id, "startRowIndex": first - 1, "endRowIndex": last,
+                    "startColumnIndex": col - 1, "endColumnIndex": col}
+
+        reqs = [{"repeatCell": {"range": rng(FIRST_DATA_ROW, last_row), "cell": {}, "fields": "note"}}]
+        for r, (ch_name, reason) in sorted(not_fetched.items()):
+            note = (f"{self.date_header}: {ch_name} page could not be read ({reason}). "
+                    f"Price left blank - this is not an out-of-stock result.")
+            reqs.append({"updateCells": {"range": rng(r, r), "rows": [{"values": [{"note": note}]}],
+                                         "fields": "note"}})
+        sh.batch_update({"requests": reqs})
+        if not_fetched:
+            logger.info(f"[{ws.title}] Noted {len(not_fetched)} products that could not be read "
+                        f"(rows {sorted(not_fetched)[:30]})")
+
+    def _missing_in_sheet(self, ws, col: int, rows: List[int], last_row: int) -> List[int]:
+        """Rows of `rows` whose cell in column `col` is empty in the live sheet."""
+        letter = col_to_letter(col)
+        values = ws.get(f"{letter}{FIRST_DATA_ROW}:{letter}{last_row}")
+        missing = []
+        for r in rows:
+            i = r - FIRST_DATA_ROW
+            val = values[i][0] if i < len(values) and values[i] else ""
+            if str(val).strip() == "":
+                missing.append(r)
+        return missing
 
     def highlight_price_changes(self, sh, ws, start_col: int, row2: List[str], all_rows: List[List[str]],
                                 today_prices: Dict[int, int], last_data_row: int):

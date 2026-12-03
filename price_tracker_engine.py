@@ -447,6 +447,9 @@ def main():
         logger.info("=" * 60)
         gsheet_brain = GoogleSheetPriceTrackerBrain(spreadsheet_id=spreadsheet_id, date_header=target_date)
         gsheet_brain.run(target_sheets=target_sheets, test_limit=test_limit)
+        if gsheet_brain.write_failed:
+            # make the GitHub run show as failed instead of ending green with empty rows
+            sys.exit("Today's block could not be fully written to the Google Sheet - see the error above.")
         if gsheet_brain.channel_failed:
             # make the GitHub run show as failed instead of ending green with empty cells
             sys.exit("No Flipkart product could be fetched - see the error above.")
