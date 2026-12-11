@@ -205,6 +205,46 @@ def is_blocked(page):
     return False
 
 
+DELIVERY_BLOCK_PHRASES = (
+    "cannot be shipped to your selected delivery location",
+    "cannot be shipped to this",
+    "cannot be delivered to this address",
+    "cannot be delivered to your selected location",
+    "can't be delivered to your selected location",
+    "can't be delivered to this address",
+    "please choose a different delivery location",
+    "select a different delivery location",
+    "delivery is not available",
+    "delivery not available",
+    "not deliverable",
+    "currently unavailable",
+    "out of stock",
+)
+
+
+def has_deliverable_offer(page):
+    """Open 'See All Buying Options' and return True if any seller offer has an Add to Cart
+    button and no delivery restriction for the current pincode."""
+    try:
+        page.locator("#buybox-see-all-buying-choices a, #buybox-see-all-buying-choices").first.click(timeout=5000)
+        page.wait_for_selector("#aod-offer, #aod-no-offer-msg, #aod-container", timeout=15000)
+        page.wait_for_timeout(1500)  # let the offer list finish rendering
+    except Exception:
+        return False
+    offers = page.locator("#aod-offer")
+    for i in range(offers.count()):
+        offer = offers.nth(i)
+        try:
+            text = " ".join((offer.text_content(timeout=1500) or "").split()).lower()
+            if any(phrase in text for phrase in DELIVERY_BLOCK_PHRASES):
+                continue
+            if offer.locator("input[name='submit.addToCart']").count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def check_stock(page, url, pincode):
     try:
         time.sleep(random.uniform(0.3, 0.8))
@@ -295,7 +335,9 @@ def check_stock(page, url, pincode):
         try:
             sabo_btn = page.locator("#buybox-see-all-buying-choices")
             if sabo_btn.count() > 0 and sabo_btn.first.is_visible(timeout=800) and not (has_atc or has_bn):
-                return "No"
+                # No default seller ("No featured offers available"), but other sellers may still
+                # sell and deliver it: decide from the offer panel instead of assuming out of stock.
+                return "Yes" if has_deliverable_offer(page) else "No"
         except:
             pass
 
