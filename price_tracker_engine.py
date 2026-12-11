@@ -39,7 +39,10 @@ from config import (
     COL_MODEL,
     COL_LINK,
     BLOCK_SIZE,
+    BLOCK_FIELDS,
     SUB_HEADERS,
+    block_fields_for,
+    previous_price_col,
     format_today_header,
 )
 from scrapers import FlipkartScraper, AmazonScraper, ProductScrapedData, report_flipkart_failures
@@ -73,10 +76,10 @@ class PriceTrackerBrain:
         logger.info(f"Loading workbook: {self.file_path}")
         self.wb = openpyxl.load_workbook(self.file_path)
 
-    def find_or_create_date_columns(self, ws, last_row: int) -> int:
+    def find_or_create_date_columns(self, ws, last_row: int):
         """
-        Locates existing 6-column block for today's date, or appends a new block.
-        Returns the 1-based start column index.
+        Locates the existing block for today's date, or appends a new 7-column block.
+        Returns (1-based start column, the block's field layout).
         """
         max_col = ws.max_column
 
@@ -85,7 +88,11 @@ class PriceTrackerBrain:
             val = ws.cell(1, c).value
             if val is not None and str(val).strip().lower() == self.date_header.strip().lower():
                 logger.info(f"[{ws.title}] Found existing column block for '{self.date_header}' at Col {c} ({get_column_letter(c)})")
-                return c
+                fields = block_fields_for([ws.cell(2, c).value, ws.cell(2, c + 1).value])
+                if fields is not BLOCK_FIELDS:
+                    logger.warning(f"[{ws.title}] Today's block was created earlier in the old 6-column "
+                                   f"layout - keeping it, so Max NCEMI is not written today.")
+                return c, fields
 
         # Block does not exist; determine last used column in row 2
         last_used_col = 20
@@ -102,8 +109,9 @@ class PriceTrackerBrain:
         all_borders = Border(top=thin_side, bottom=thin_side, left=thin_side, right=thin_side)
         header_font = Font(name="Arial", size=8, bold=True, color="FFFFFF")
         header_fill = PatternFill(start_color="3D85C6", end_color="3D85C6", fill_type="solid")
-        prev_date_cell = ws.cell(1, new_start_col - BLOCK_SIZE)
-        if prev_date_cell.fill and prev_date_cell.fill.fill_type:
+        prev_price_col = previous_price_col(new_start_col, lambda c: ws.cell(2, c).value)
+        prev_date_cell = ws.cell(1, prev_price_col) if prev_price_col else None
+        if prev_date_cell is not None and prev_date_cell.fill and prev_date_cell.fill.fill_type:
             header_fill = copy.copy(prev_date_cell.fill)
 
         # 1. Header Row 1: Date label (White text, blue fill, Arial 8, bold, Merge and Center with All Borders)
@@ -137,7 +145,7 @@ class PriceTrackerBrain:
                 data_c.alignment = data_align
                 data_c.font = data_font
 
-        return new_start_col
+        return new_start_col, BLOCK_FIELDS
 
     def execute_sheet(self, ws, test_limit: Optional[int] = None, skip_existing: bool = False):
         """Executes price tracking on a single worksheet"""
@@ -163,18 +171,24 @@ class PriceTrackerBrain:
             return
 
         last_row = max(item["row"] for item in rows_to_process)
-        start_col = self.find_or_create_date_columns(ws, last_row)
+        start_col, fields = self.find_or_create_date_columns(ws, last_row)
+        col = {f: start_col + i for i, f in enumerate(fields)}      # field -> column number
 
-        col_price = start_col
-        col_bank = start_col + 1
-        col_coupon = start_col + 2
-        col_nep = start_col + 3
-        col_rating = start_col + 4
-        col_rc = start_col + 5
+        col_price = col["price"]
+        col_bank = col["bank"]
+        col_coupon = col["coupon"]
+        col_nep = col["nep"]
+        col_rating = col["rating"]
+        col_rc = col["rc"]
+        col_ncemi = col.get("ncemi")        # None for a block in the old 6-column layout
 
         col_price_letter = get_column_letter(col_price)
         col_bank_letter = get_column_letter(col_bank)
         col_coupon_letter = get_column_letter(col_coupon)
+
+        def put_ncemi(r: int, value) -> None:
+            if col_ncemi:
+                ws.cell(r, col_ncemi, value)
 
         logger.info(f"[{ws.title}] Total rows to monitor: {len(rows_to_process)} (Rows {FIRST_DATA_ROW} to {last_row})")
 
@@ -228,6 +242,7 @@ class PriceTrackerBrain:
             # Check if link is empty / placeholder
             if not link or not link.startswith("http"):
                 ws.cell(r, col_price, None)
+                put_ncemi(r, None)
                 ws.cell(r, col_bank, None)
                 ws.cell(r, col_coupon, 0)
                 ws.cell(r, col_rating, None)
@@ -255,6 +270,7 @@ class PriceTrackerBrain:
             if scraped_data and isinstance(scraped_data.price, int):
                 today_prices[r] = scraped_data.price
                 ws.cell(r, col_price, scraped_data.price)
+                put_ncemi(r, scraped_data.ncemi)            # None (blank) = could not be read
                 ws.cell(r, col_bank, scraped_data.bank_offer)
                 ws.cell(r, col_coupon, scraped_data.coupon or 0)
                 ws.cell(r, col_rating, scraped_data.rating)
@@ -263,6 +279,7 @@ class PriceTrackerBrain:
                 nep_calc = scraped_data.price - (scraped_data.bank_offer or 0) - (scraped_data.coupon or 0)
                 logger.info(
                     f"  [SUCCESS] Price: Rs.{scraped_data.price:,} | "
+                    f"Max NCEMI: {scraped_data.ncemi or '-'} | "
                     f"Bank Offer: Rs.{scraped_data.bank_offer or 0:,} | "
                     f"Coupon: Rs.{scraped_data.coupon or 0:,} | "
                     f"NEP: Rs.{nep_calc:,} | "
@@ -274,6 +291,7 @@ class PriceTrackerBrain:
                 # blank instead of writing a false 'OOS'
                 logger.warning(f"  [FETCH ERROR] {scraped_data.error_msg} - price left blank")
                 ws.cell(r, col_price, None)
+                put_ncemi(r, None)
                 ws.cell(r, col_bank, None)
                 ws.cell(r, col_coupon, 0)
                 ws.cell(r, col_rating, scraped_data.rating)
@@ -282,6 +300,7 @@ class PriceTrackerBrain:
             elif scraped_data and (scraped_data.price == "OOS" or not scraped_data.in_stock):
                 logger.info(f"  [OOS] Marked as OOS across all pincodes | Rating: {scraped_data.rating} ({scraped_data.rating_count or 0})")
                 ws.cell(r, col_price, "OOS")
+                put_ncemi(r, None)
                 ws.cell(r, col_bank, None)
                 ws.cell(r, col_coupon, 0)
                 ws.cell(r, col_rating, scraped_data.rating)
@@ -291,6 +310,7 @@ class PriceTrackerBrain:
                 err = scraped_data.error_msg if scraped_data else "Failed to fetch"
                 logger.warning(f"  [OOS / ERROR] {err}")
                 ws.cell(r, col_price, "OOS")
+                put_ncemi(r, None)
                 ws.cell(r, col_bank, None)
                 ws.cell(r, col_coupon, 0)
                 if scraped_data:
@@ -311,13 +331,13 @@ class PriceTrackerBrain:
 
     def highlight_price_changes(self, ws, col_price: int, today_prices: Dict[int, int], last_row: int):
         """
-        Compares today's Price with the Price of the previous date block (6 columns to the left):
+        Compares today's Price with the Price of the previous date block (7 columns to the left,
+        or 6 for a block written before the Max NCEMI column existed):
           price increased -> Light Red 3 fill, price decreased -> Light Green 3 fill.
         Unchanged prices, OOS (either day) and rows without a previous price get no fill.
         """
-        prev_col = col_price - BLOCK_SIZE
-        prev_header = str(ws.cell(2, prev_col).value or "").strip().lower() if prev_col >= 1 else ""
-        if prev_header != SUB_HEADERS[0].strip().lower():
+        prev_col = previous_price_col(col_price, lambda c: ws.cell(2, c).value)
+        if prev_col is None:
             logger.info(f"[{ws.title}] No previous-day Price column found - skipping price-change highlighting.")
             return
 

@@ -49,6 +49,7 @@ class ProductScrapedData:
     rating_count: Optional[int] = None
     error_msg: str = ""
     fetch_error: bool = False  # True = could not be fetched (blocked/timeout), NOT a confirmed OOS
+    ncemi: Optional[str] = None  # longest No Cost EMI tenure: "0m" / "3m" / "6m" / ...; None = unknown
 
 
 # ─────────────────────────────────────────────────────────────
@@ -357,6 +358,10 @@ class FlipkartScraper:
         else:
             data.bank_offer = None
 
+        # 2b. Longest No Cost EMI tenure
+        months = flipkart_max_ncemi(slots)
+        data.ncemi = f"{months}m" if months is not None else None
+
         # 3. Rating & Rating Count
         try:
             page_data = state.get("multiWidgetState", {}).get("pageDataResponse", {})
@@ -415,6 +420,59 @@ class FlipkartScraper:
         rc_match = re.search(r'([\d,]+)\s+Ratings\b', html_text)
         if rc_match:
             data.rating_count = clean_digits(rc_match.group(1))
+
+
+FLIPKART_EMI_CARDS_SHOWN = 12     # the product page draws only the first 12 "EMI offers" cards
+FLIPKART_NCEMI_SKIP_BANKS: Tuple[str, ...] = ()   # bank codes not counted (e.g. "BAJAJFINSERV")
+
+
+def flipkart_max_ncemi(slots: List[Dict[str, Any]],
+                       skip_banks: Optional[Tuple[str, ...]] = None) -> Optional[int]:
+    """
+    Longest No Cost EMI tenure (months) on a Flipkart product page, from the product's own
+    offers widget (ATLAS_NEP_V2) - never from "Similar products", which carry their own
+    "with No Cost EMI offer" labels.
+
+    Looks where a person would: the EMI panel's header ("₹8,540 x 6m" + "... No Cost EMI") and
+    the "EMI offers" cards the page shows, one per bank, e.g. "₹8,540/m (6 months)" +
+    "Credit Card • No Cost EMI". Cards without "No Cost EMI" (plain EMI with a discount) and other
+    sections (Bank offers, Instant loan offers, Exchange) are not counted.
+    Returns 0 when nothing is No Cost EMI, None when the page has no offers widget at all.
+    """
+    skip = tuple(b.upper() for b in (FLIPKART_NCEMI_SKIP_BANKS if skip_banks is None else skip_banks))
+    found = False
+    best = 0
+    for slot in slots:
+        w = (slot.get('slotData') or {}).get('widget') or {}
+        if w.get('type') != 'ATLAS_NEP_V2':
+            continue
+        found = True
+        for offer in (w.get('data') or {}).get('offers') or []:
+            v = offer.get('value') or {}
+            head = f"{v.get('title') or ''} {v.get('subtitle') or ''}"
+            if 'no cost emi' in head.lower():
+                m = re.search(r'x\s*(\d+)\s*m\b', head, re.I)
+                if m:
+                    best = max(best, int(m.group(1)))
+            for section in v.get('offerSummariesRC') or []:
+                tr = section.get('tracking') or {}
+                if not (tr.get('metaInfoLabelKey') == 'EMI offers' or tr.get('contentType') == 'OfferDetails:PBO_EMI'):
+                    continue
+                cards = ((section.get('value') or {}).get('bankOfferGrid') or [])[:FLIPKART_EMI_CARDS_SHOWN]
+                for card in cards:
+                    cv = card.get('value') or {}
+                    ct = card.get('tracking') or {}
+                    sub = " ".join(c.get('contentValue') or '' for c in
+                                   ((cv.get('offerSubTitleRC') or {}).get('value') or {}).get('contentList') or [])
+                    if 'no cost emi' not in f"{sub} {ct.get('contentTitle') or ''}".lower():
+                        continue
+                    bank = str(ct.get('contentTitle') or '').split('_')[0].upper()
+                    if bank in skip:
+                        continue
+                    m = re.search(r'(\d+)\s*months?', f"{cv.get('tenure') or ''} {ct.get('metaInfoLabelValue') or ''}", re.I)
+                    if m:
+                        best = max(best, int(m.group(1)))
+    return best if found else None
 
 
 def report_flipkart_failures(fk: "FlipkartScraper", urls: List[str], sheet_title: str) -> bool:
@@ -506,6 +564,8 @@ class AmazonScraper:
                 pct = clean_float(coupon)
                 coupon = int(round(price * pct / 100.0)) if pct else 0
             data.coupon = int(coupon) if 0 < coupon < price else 0
+            months = res.get("ncemi")          # from the "EMI options" popup
+            data.ncemi = f"{months}m" if isinstance(months, int) else None
             if res.get("city"):
                 logger.info(f"  [Amazon] In stock at {res['city']} ({res.get('pincode')})")
         elif status.startswith("OOS"):

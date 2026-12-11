@@ -35,8 +35,10 @@ from config import (
     COL_CHANNEL,
     COL_MODEL,
     COL_LINK,
-    BLOCK_SIZE,
+    BLOCK_FIELDS,
     SUB_HEADERS,
+    block_fields_for,
+    previous_price_col,
     format_today_header,
 )
 from scrapers import FlipkartScraper, AmazonScraper, ProductScrapedData, report_flipkart_failures
@@ -161,10 +163,15 @@ class GoogleSheetPriceTrackerBrain:
 
         # 1. Search for existing date block in row 1
         start_col = None
+        fields = BLOCK_FIELDS
         for idx, val in enumerate(row1):
             if str(val).strip().lower() == self.date_header.strip().lower():
                 start_col = idx + 1
                 logger.info(f"[{ws.title}] Found existing date block for '{self.date_header}' at Col {start_col} ({col_to_letter(start_col)})")
+                fields = block_fields_for(row2[idx:idx + 2])
+                if fields is not BLOCK_FIELDS:
+                    logger.warning(f"[{ws.title}] Today's block was created earlier in the old 6-column "
+                                   f"layout - keeping it, so Max NCEMI is not written today.")
                 break
 
         # 2. If not found, find last column in row 2 with data
@@ -177,7 +184,7 @@ class GoogleSheetPriceTrackerBrain:
             logger.info(f"[{ws.title}] Creating NEW date block for '{self.date_header}' starting at Col {start_col} ({col_to_letter(start_col)})")
 
             # Check if worksheet needs more columns
-            needed_cols = start_col + BLOCK_SIZE - 1
+            needed_cols = start_col + len(fields) - 1
             if needed_cols > ws.col_count:
                 ws.add_cols(needed_cols - ws.col_count + 10)
 
@@ -189,8 +196,9 @@ class GoogleSheetPriceTrackerBrain:
             ]
             ws.update_cells(sub_header_cells, value_input_option="USER_ENTERED")
 
+        block_size = len(fields)
         start_letter = col_to_letter(start_col)
-        end_letter = col_to_letter(start_col + BLOCK_SIZE - 1)
+        end_letter = col_to_letter(start_col + block_size - 1)
 
         # 3. Format Date Header: White text, blue fill, Arial 8, Bold, Merge and Center
         try:
@@ -242,7 +250,7 @@ class GoogleSheetPriceTrackerBrain:
         last_data_row = max(active_row_indices) if active_row_indices else ws.row_count
         logger.info(f"[{ws.title}] Found {len(active_row_indices)} active rows (Rows {FIRST_DATA_ROW} to {last_data_row})")
 
-        # 6. Apply All Borders to the entire 6-column block (Row 1 to last_data_row)
+        # 6. Apply All Borders to the entire date block (Row 1 to last_data_row)
         try:
             border_req = {
                 "updateBorders": {
@@ -251,7 +259,7 @@ class GoogleSheetPriceTrackerBrain:
                         "startRowIndex": 0,
                         "endRowIndex": last_data_row,
                         "startColumnIndex": start_col - 1,
-                        "endColumnIndex": start_col + BLOCK_SIZE - 1,
+                        "endColumnIndex": start_col + block_size - 1,
                     },
                     "top": {"style": "SOLID", "width": 1, "color": {"red": 0, "green": 0, "blue": 0}},
                     "bottom": {"style": "SOLID", "width": 1, "color": {"red": 0, "green": 0, "blue": 0}},
@@ -281,16 +289,15 @@ class GoogleSheetPriceTrackerBrain:
         except Exception as e:
             logger.warning(f"Note on data rows alignment: {e}")
 
-        col_price = start_col
-        col_bank = start_col + 1
-        col_coupon = start_col + 2
-        col_nep = start_col + 3
-        col_rating = start_col + 4
-        col_rc = start_col + 5
+        col = {f: start_col + i for i, f in enumerate(fields)}      # field -> column number
+        col_price = col["price"]
+        col_price_letter = col_to_letter(col["price"])
+        col_bank_letter = col_to_letter(col["bank"])
+        col_coupon_letter = col_to_letter(col["coupon"])
 
-        col_price_letter = start_letter
-        col_bank_letter = col_to_letter(col_bank)
-        col_coupon_letter = col_to_letter(col_coupon)
+        def block_cells(r: int, **vals: Any) -> List[gspread.Cell]:
+            """Today's cells of row r, in the block's column order."""
+            return [gspread.Cell(r, col[f], vals.get(f, "")) for f in fields]
 
         cells_to_update = []
         today_prices = {}       # row -> price fetched today (numbers only, no OOS)
@@ -339,14 +346,7 @@ class GoogleSheetPriceTrackerBrain:
             nep_formula = f"=IFERROR({col_price_letter}{r}-{col_bank_letter}{r}-{col_coupon_letter}{r},0)"
 
             if not link or not link.startswith("http"):
-                cells_to_update.extend([
-                    gspread.Cell(r, col_price, ""),
-                    gspread.Cell(r, col_bank, ""),
-                    gspread.Cell(r, col_coupon, 0),
-                    gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, ""),
-                    gspread.Cell(r, col_rc, ""),
-                ])
+                cells_to_update.extend(block_cells(r, coupon=0, nep=nep_formula))
                 continue
 
             if test_limit and processed_count >= test_limit:
@@ -377,17 +377,20 @@ class GoogleSheetPriceTrackerBrain:
             if scraped and isinstance(scraped.price, int):
                 today_prices[r] = scraped.price
                 filled_rows.append(r)
-                cells_to_update.extend([
-                    gspread.Cell(r, col_price, scraped.price),
-                    gspread.Cell(r, col_bank, scraped.bank_offer if scraped.bank_offer else ""),
-                    gspread.Cell(r, col_coupon, scraped.coupon or 0),
-                    gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, scraped.rating if scraped.rating else ""),
-                    gspread.Cell(r, col_rc, scraped.rating_count if scraped.rating_count else ""),
-                ])
+                cells_to_update.extend(block_cells(
+                    r,
+                    price=scraped.price,
+                    ncemi=scraped.ncemi or "",          # blank = could not be read
+                    bank=scraped.bank_offer if scraped.bank_offer else "",
+                    coupon=scraped.coupon or 0,
+                    nep=nep_formula,
+                    rating=scraped.rating if scraped.rating else "",
+                    rc=scraped.rating_count if scraped.rating_count else "",
+                ))
                 nep_val = scraped.price - (scraped.bank_offer or 0) - (scraped.coupon or 0)
                 logger.info(
                     f"  [SUCCESS] Price: Rs.{scraped.price:,} | "
+                    f"Max NCEMI: {scraped.ncemi or '-'} | "
                     f"Bank Offer: Rs.{scraped.bank_offer or 0:,} | "
                     f"Coupon: Rs.{scraped.coupon or 0:,} | "
                     f"NEP: Rs.{nep_val:,} | "
@@ -397,39 +400,30 @@ class GoogleSheetPriceTrackerBrain:
             elif scraped and getattr(scraped, "fetch_error", False):
                 # could not be fetched at any pincode (blocked / timeout): leave the price
                 # blank instead of writing a false 'OOS'
-                cells_to_update.extend([
-                    gspread.Cell(r, col_price, ""),
-                    gspread.Cell(r, col_bank, ""),
-                    gspread.Cell(r, col_coupon, 0),
-                    gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, scraped.rating if scraped.rating else ""),
-                    gspread.Cell(r, col_rc, scraped.rating_count if scraped.rating_count else ""),
-                ])
+                cells_to_update.extend(block_cells(
+                    r, coupon=0, nep=nep_formula,
+                    rating=scraped.rating if scraped.rating else "",
+                    rc=scraped.rating_count if scraped.rating_count else "",
+                ))
                 logger.warning(f"  [FETCH ERROR] {scraped.error_msg} - price left blank")
                 not_fetched[r] = (ch_name, scraped.error_msg or "unknown error")
                 fail_count += 1
             elif scraped and (scraped.price == "OOS" or not scraped.in_stock):
                 filled_rows.append(r)
                 oos_count += 1
-                cells_to_update.extend([
-                    gspread.Cell(r, col_price, "OOS"),
-                    gspread.Cell(r, col_bank, ""),
-                    gspread.Cell(r, col_coupon, 0),
-                    gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, scraped.rating if scraped.rating else ""),
-                    gspread.Cell(r, col_rc, scraped.rating_count if scraped.rating_count else ""),
-                ])
+                cells_to_update.extend(block_cells(
+                    r, price="OOS", coupon=0, nep=nep_formula,
+                    rating=scraped.rating if scraped.rating else "",
+                    rc=scraped.rating_count if scraped.rating_count else "",
+                ))
                 logger.info(f"  [OOS] Marked as OOS across all pincodes | Rating: {scraped.rating} ({scraped.rating_count or 0})")
                 fail_count += 1
             else:
-                cells_to_update.extend([
-                    gspread.Cell(r, col_price, "OOS"),
-                    gspread.Cell(r, col_bank, ""),
-                    gspread.Cell(r, col_coupon, 0),
-                    gspread.Cell(r, col_nep, nep_formula),
-                    gspread.Cell(r, col_rating, scraped.rating if scraped and scraped.rating else ""),
-                    gspread.Cell(r, col_rc, scraped.rating_count if scraped and scraped.rating_count else ""),
-                ])
+                cells_to_update.extend(block_cells(
+                    r, price="OOS", coupon=0, nep=nep_formula,
+                    rating=scraped.rating if scraped and scraped.rating else "",
+                    rc=scraped.rating_count if scraped and scraped.rating_count else "",
+                ))
                 filled_rows.append(r)
                 oos_count += 1
                 fail_count += 1
@@ -536,13 +530,13 @@ class GoogleSheetPriceTrackerBrain:
     def highlight_price_changes(self, sh, ws, start_col: int, row2: List[str], all_rows: List[List[str]],
                                 today_prices: Dict[int, int], last_data_row: int):
         """
-        Compares today's Price with the Price of the previous date block (6 columns to the left):
+        Compares today's Price with the Price of the previous date block (7 columns to the left,
+        or 6 for a block written before the Max NCEMI column existed):
           price increased -> Light Red 3 fill, price decreased -> Light Green 3 fill.
         Unchanged prices, OOS (either day) and rows without a previous price get no fill.
         """
-        prev_col = start_col - BLOCK_SIZE
-        prev_header = row2[prev_col - 1].strip().lower() if 0 < prev_col <= len(row2) else ""
-        if prev_col < 1 or prev_header != SUB_HEADERS[0].strip().lower():
+        prev_col = previous_price_col(start_col, lambda c: row2[c - 1] if 0 < c <= len(row2) else "")
+        if prev_col is None:
             logger.info(f"[{ws.title}] No previous-day Price column found - skipping price-change highlighting.")
             return
 

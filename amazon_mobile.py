@@ -117,6 +117,9 @@ def parse_product(html, pincode):
         return clean(n) if n is not None else ""
 
     d["title"] = text_of('//*[@id="title"]')
+    # seller whose EMI plans the page's "EMI options" popup shows (needed to load that popup)
+    mid = first('//input[@id="emiMerchantIdField"]/@value')
+    d["emi_merchant"] = str(mid) if mid else None
 
     # which pincode did Amazon actually render this page for?
     loc = text_of('//*[@id="glow-ingress-single-line"]') or text_of('//*[@id="glow-ingress-line2"]') \
@@ -259,6 +262,37 @@ def parse_product(html, pincode):
     can_buy = bool(doc.xpath('//*[@id="add-to-cart-button" or @id="buy-now-button"]'))
     d["in_stock"] = bool(can_buy and price and not OOS_PAT.search(avail))
     return d
+
+
+EMI_OPTIONS_URL = BASE + "/gp/product/ajax/emiMenueSVAjaxExperience"
+
+
+def parse_emi_options(html):
+    """
+    Longest No Cost EMI tenure (months) in the "EMI options" popup of a product page.
+
+    The popup (what the product page loads when "EMI options" is tapped) lists every bank in
+    three groups (Amazon Pay Later, credit cards, debit cards). Banks offering No Cost EMI
+    carry data-inemi-nce="true" and a "No Cost EMI Plans" table with rows like
+    "₹4,166 x 3m" - exactly what the popup's "View only 'No Cost EMI' options" switch shows.
+    Returns 0 when no bank offers No Cost EMI, None when the popup could not be read.
+    """
+    if not html or not html.strip():
+        return None
+    doc = LH.fromstring(html)
+    banks = doc.xpath('//*[contains(concat(" ", normalize-space(@class), " "), " inemi-single-bank ")]')
+    if not banks:
+        return None
+    best = 0
+    for bank in banks:
+        if bank.get("data-inemi-nce") != "true":
+            continue
+        months = [int(m) for tb in bank.xpath('.//table[contains(@class,"inemi-single-nce-table")]')
+                  for m in re.findall(r"x\s*(\d+)\s*m\b", tb.text_content())]
+        if not months:
+            return None          # a No Cost EMI bank whose plans we cannot read: unknown, not 0
+        best = max(best, max(months))
+    return best
 
 
 # --------------------------------------------------------------------------- network
@@ -415,6 +449,31 @@ class Fetcher:
             print(f"  ! could not set location {pincode} (try {self.tries[pincode]})", flush=True)
         return ok
 
+    async def fetch_ncemi(self, asin, pincode, merchant):
+        """Load the product's "EMI options" popup on this pincode's session and return the
+        longest No Cost EMI tenure in months (0 = none), or None if it could not be read."""
+        s = self.sessions.get(pincode)
+        if s is None:
+            return None
+        params = {"asin": asin, "showFeatures": "inPriceBlockEmi-secondaryviews,inemi"}
+        if merchant:
+            params["merchantId"] = merchant
+        hdr = {"accept": "text/html; charset=utf-8", "x-requested-with": "XMLHttpRequest",
+               "referer": f"{BASE}/gp/aw/d/{asin}?th=1&psc=1"}
+        for attempt in range(RETRIES):
+            try:
+                async with self.sem:
+                    self.requests += 1
+                    r = await s.get(EMI_OPTIONS_URL, params=params, headers=hdr, timeout=TIMEOUT)
+                if r.status_code == 200 and not BLOCK_PAT.search(r.text[:20000]):
+                    months = parse_emi_options(r.text)
+                    if months is not None:
+                        return months
+            except Exception:
+                pass
+            await asyncio.sleep(1.5 * (attempt + 1) + random.random())
+        return None
+
     async def warm(self, pincodes, url):
         await asyncio.gather(*(self._session_for(p, url) for _, p in pincodes), return_exceptions=True)
 
@@ -475,6 +534,8 @@ async def check_product(f, asin):
                 r["oos_in"] = [t["city"] for t in tried if not t["in_stock"] and not t["error"]]
                 r["failed"] = fails()
                 r["status"] = "In Stock"
+                # longest No Cost EMI tenure from the "EMI options" popup (same session/pincode)
+                r["ncemi"] = await f.fetch_ncemi(asin, r["pincode"], r.get("emi_merchant"))
                 return r
     best = next((t for t in tried if not t["error"]), tried[0])
     best = dict(best)
@@ -606,6 +667,7 @@ async def _fetch_many(asins, concurrency, log):
                 log(f"[Amazon {done}/{len(asins)}] {asin} {res['status']} "
                     f"{res.get('city', '') if res['status'] == 'In Stock' else ''} "
                     f"price={res.get('price')} offer={res.get('max_offer')} coupon={res.get('coupon')}"
+                    f" ncemi={res.get('ncemi')}"
                     + (f" | failed: {', '.join(res['failed'])}" if res.get("failed") else ""))
             out[asin] = res
 

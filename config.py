@@ -2,6 +2,7 @@
 
 import os
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 
 # ==========================================
 # FILE & SHEET CONFIGURATION
@@ -60,16 +61,38 @@ COL_MODEL = 7           # Col G: Model
 COL_DISPLAY_TECH = 8    # Col H: Display Tech
 COL_LINK = 9            # Col I: Product Link
 
-# Daily block layout (6 columns per date)
-BLOCK_SIZE = 6
+# Daily block layout (7 columns per date). BLOCK_FIELDS[i] is what goes in the block's i-th
+# column, SUB_HEADERS[i] is its header in row 2.
+BLOCK_FIELDS = ["price", "ncemi", "bank", "coupon", "nep", "rating", "rc"]
 SUB_HEADERS = [
     "Price",
+    "Max NCEMI",            # longest No Cost EMI tenure: 0m / 3m / 6m / 12m ...
     "Cash Back / Bank_offer",
     "Coupon",
     "NEP",
     "\nRating",
     "Rating Count"
 ]
+BLOCK_SIZE = len(SUB_HEADERS)
+# Blocks written before the Max NCEMI column existed (6 columns). Only used when today's block
+# was already created in that layout earlier the same day, so a re-run does not shift columns.
+OLD_BLOCK_FIELDS = ["price", "bank", "coupon", "nep", "rating", "rc"]
+
+
+def block_fields_for(headers) -> list:
+    """Layout of an existing date block, from its row-2 headers (starting at its Price column)."""
+    second = str(headers[1]).strip() if len(headers) > 1 and headers[1] is not None else ""
+    return OLD_BLOCK_FIELDS if second == "Cash Back / Bank_offer" else BLOCK_FIELDS
+
+
+def previous_price_col(start_col: int, header_at) -> Optional[int]:
+    """Price column of the date block just left of `start_col` (that block may be 7 or 6
+    columns wide); None if there is none. header_at(col) returns the row-2 header of a column."""
+    for width in (BLOCK_SIZE, len(OLD_BLOCK_FIELDS)):
+        c = start_col - width
+        if c >= 1 and str(header_at(c) or "").strip().lower() == SUB_HEADERS[0].lower():
+            return c
+    return None
 
 # Scraping settings
 DEFAULT_PINCODE = "110001"       # Delhi
