@@ -76,6 +76,9 @@ TOKEN_PAT = re.compile(r'id="glowValidationToken"[^>]*value="([^"]+)"')
 TOKEN_PAT2 = re.compile(r'value="([^"]+)"[^>]*id="glowValidationToken"')
 GROUP_RETRIES = 2      # extra rounds for pincodes that failed (timeout / blocked / wrong location)
 MAX_LOCATION_TRIES = 6  # per pincode, how often we try to (re)set the delivery location
+NCEMI_RETRIES = 3       # tries per product for the "EMI options" popup (Max NCEMI)
+NCEMI_LATE_TRIES = 3    # tries per product in the slow second pass for popups that failed
+NCEMI_LATE_CONCURRENCY = 2
 
 
 # --------------------------------------------------------------------------- helpers
@@ -314,6 +317,7 @@ class Fetcher:
         self.tries = {}         # pincode -> location attempts so far
         self.good_url = None    # a product page known to carry a usable location token
         self.requests = 0
+        self.ncemi_errors = {}  # asin -> why its "EMI options" popup could not be read
 
     async def close(self):
         await asyncio.gather(*(s.close() for s in self.sessions.values()), return_exceptions=True)
@@ -449,29 +453,44 @@ class Fetcher:
             print(f"  ! could not set location {pincode} (try {self.tries[pincode]})", flush=True)
         return ok
 
-    async def fetch_ncemi(self, asin, pincode, merchant):
+    async def fetch_ncemi(self, asin, pincode, merchant, tries=NCEMI_RETRIES):
         """Load the product's "EMI options" popup on this pincode's session and return the
-        longest No Cost EMI tenure in months (0 = none), or None if it could not be read."""
+        longest No Cost EMI tenure in months (0 = none), or None if it could not be read
+        (the reason is kept in self.ncemi_errors[asin]).
+
+        Amazon refuses this popup request with its 503 "automated access" page when it is
+        throttling the caller (far more often from cloud servers such as GitHub Actions than
+        from an Indian home/office connection). That refusal is respected: the request is only
+        retried after a pause, and the cell is left blank if Amazon keeps refusing."""
         s = self.sessions.get(pincode)
         if s is None:
+            self.ncemi_errors[asin] = "no session"
             return None
         params = {"asin": asin, "showFeatures": "inPriceBlockEmi-secondaryviews,inemi"}
         if merchant:
             params["merchantId"] = merchant
         hdr = {"accept": "text/html; charset=utf-8", "x-requested-with": "XMLHttpRequest",
                "referer": f"{BASE}/gp/aw/d/{asin}?th=1&psc=1"}
-        for attempt in range(RETRIES):
+        reason = "not tried"
+        for attempt in range(tries):
+            if attempt:
+                await asyncio.sleep(3 * attempt + 2 * random.random())
             try:
                 async with self.sem:
                     self.requests += 1
                     r = await s.get(EMI_OPTIONS_URL, params=params, headers=hdr, timeout=TIMEOUT)
-                if r.status_code == 200 and not BLOCK_PAT.search(r.text[:20000]):
-                    months = parse_emi_options(r.text)
-                    if months is not None:
-                        return months
-            except Exception:
-                pass
-            await asyncio.sleep(1.5 * (attempt + 1) + random.random())
+            except Exception as e:                  # timeout, connection reset ...
+                reason = type(e).__name__
+                continue
+            if r.status_code != 200 or BLOCK_PAT.search(r.text[:20000]):
+                reason = f"HTTP {r.status_code}" + (" robot check" if BLOCK_PAT.search(r.text[:20000]) else "")
+                continue
+            months = parse_emi_options(r.text)
+            if months is not None:
+                self.ncemi_errors.pop(asin, None)
+                return months
+            reason = f"popup not readable ({len(r.text)} bytes)"
+        self.ncemi_errors[asin] = reason
         return None
 
     async def warm(self, pincodes, url):
@@ -649,6 +668,33 @@ def run_async(coro):
     return asyncio.run(coro)
 
 
+async def _retry_ncemi(f, out, log):
+    """Second, slow pass for in-stock products whose "EMI options" popup could not be read
+    in the main (fully concurrent) pass - Amazon refuses far fewer requests when they come
+    one or two at a time."""
+    late = [a for a, r in out.items()
+            if r.get("status") == "In Stock" and r.get("ncemi") is None and r.get("pincode")]
+    if not late:
+        return
+    if log:
+        log(f"[Amazon] Max NCEMI not read for {len(late)} products - trying them again slowly...")
+    await asyncio.sleep(5 + 3 * random.random())
+    sem = asyncio.Semaphore(NCEMI_LATE_CONCURRENCY)
+
+    async def again(asin):
+        r = out[asin]
+        async with sem:
+            r["ncemi"] = await f.fetch_ncemi(asin, r["pincode"], r.get("emi_merchant"),
+                                             tries=NCEMI_LATE_TRIES)
+
+    await asyncio.gather(*(again(a) for a in late), return_exceptions=True)
+    still = [a for a in late if out[a].get("ncemi") is None]
+    if log:
+        log(f"[Amazon] Max NCEMI second pass: read {len(late) - len(still)} of {len(late)}"
+            + (f"; still blank: " + ", ".join(f"{a} ({f.ncemi_errors.get(a)})" for a in still[:40])
+               if still else ""))
+
+
 async def _fetch_many(asins, concurrency, log):
     f = Fetcher(concurrency)
     out, done = {}, 0
@@ -668,10 +714,13 @@ async def _fetch_many(asins, concurrency, log):
                     f"{res.get('city', '') if res['status'] == 'In Stock' else ''} "
                     f"price={res.get('price')} offer={res.get('max_offer')} coupon={res.get('coupon')}"
                     f" ncemi={res.get('ncemi')}"
+                    + (f" ({f.ncemi_errors.get(asin)})" if asin in f.ncemi_errors
+                       and res['status'] == 'In Stock' else "")
                     + (f" | failed: {', '.join(res['failed'])}" if res.get("failed") else ""))
             out[asin] = res
 
         await asyncio.gather(*(work(a) for a in asins))
+        await _retry_ncemi(f, out, log)
     finally:
         await f.close()
     return out
