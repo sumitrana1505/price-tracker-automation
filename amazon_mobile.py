@@ -324,6 +324,57 @@ def parse_product(html, pincode):
     return d
 
 
+DESKTOP_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+DESKTOP_IMPERSONATE = "chrome131"   # desktop pages need a desktop browser fingerprint
+OFFER_CONCURRENCY = 4    # simultaneous desktop page requests
+OFFER_RETRIES = 3        # tries per product for the desktop page's "Offers" boxes
+OFFER_LATE_TRIES = 4     # tries per product in the slow second pass
+OFFER_LATE_CONCURRENCY = 1
+
+
+def parse_offer_headlines(html):
+    """
+    The "Bank Offer" and "Cashback" boxes of the desktop product page's "Offers" row, e.g.
+    "Bank Offer | Upto ₹4,000.00 discount on select Credit Cards" and
+    "Cashback | Upto ₹2,189.00 cashback as Amazon Pay Balance when ...".
+    Returns {"bank": amount or None, "cashback": amount or None, "bank_text", "cashback_text"}
+    (None = that box is not on the page), or None when the page has no "Offers" row at all.
+    """
+    doc = LH.fromstring(html)
+    if not doc.xpath('//*[@id="vsxoffers_feature_div"]'):
+        return None
+    loc = doc.xpath('//*[@id="glow-ingress-line2" or @id="glow-ingress-single-line"]')
+    out = {"bank": None, "cashback": None, "bank_text": None, "cashback_text": None,
+           "location": clean(loc[0]) if loc else ""}       # e.g. "Mumbai 400008"
+    for box in doc.xpath('//*[@id="vsxoffers_feature_div"]//*[starts-with(@id,"itembox-")]'):
+        kind = box.get("id")[8:].lower()               # InstantBankDiscount / GCCashback / ...
+        title_n = box.xpath('.//*[contains(@class,"offers-items-title")]')
+        title = clean(title_n[0]).lower() if title_n else ""
+        body_n = box.xpath('.//*[contains(@class,"offers-items-content")]')
+        body = clean(body_n[0]) if body_n else clean(box)
+        m = re.search(r"₹\s?(\d[\d,]*(?:\.\d+)?)", body)
+        if not m:
+            continue
+        amount = float(m.group(1).replace(",", ""))
+        amount = int(amount) if amount.is_integer() else amount
+        if "instantbankdiscount" in kind or title == "bank offer":
+            key = "bank"
+        elif "cashback" in kind or title == "cashback":
+            key = "cashback"
+        else:
+            continue                                   # No Cost EMI, Partner Offers, ...
+        if out[key] is None or amount > out[key]:
+            out[key], out[key + "_text"] = amount, body
+    return out
+
+
 EMI_OPTIONS_URL = BASE + "/gp/product/ajax/emiMenueSVAjaxExperience"
 
 
@@ -375,9 +426,14 @@ class Fetcher:
         self.good_url = None    # a product page known to carry a usable location token
         self.requests = 0
         self.ncemi_errors = {}  # asin -> why its "EMI options" popup could not be read
+        self.offer_errors = {}  # asin -> why its "Bank Offer" / "Cashback" boxes could not be read
+        self.dsessions = {}     # pincode -> desktop AsyncSession (for the "Offers" boxes) or None
+        self.dsem = asyncio.Semaphore(OFFER_CONCURRENCY)   # desktop pages are throttled sooner
 
     async def close(self):
-        await asyncio.gather(*(s.close() for s in self.sessions.values()), return_exceptions=True)
+        await asyncio.gather(*(s.close() for s in list(self.sessions.values()) +
+                               [d for d in self.dsessions.values() if d is not None]),
+                             return_exceptions=True)
 
     async def _get(self, session, url):
         last = None
@@ -550,6 +606,74 @@ class Fetcher:
         self.ncemi_errors[asin] = reason
         return None
 
+    async def _new_desktop_session(self, pincode, url):
+        """A desktop-browser session whose delivery location is `pincode`, or None."""
+        s = AsyncSession(impersonate=DESKTOP_IMPERSONATE, headers=DESKTOP_HEADERS,
+                         max_clients=OFFER_CONCURRENCY)
+        try:
+            async with self.dsem:
+                self.requests += 1
+                r = await s.get(url, timeout=TIMEOUT)
+            if await self._set_location(s, pincode, r.text if r.status_code == 200 else "", url):
+                return s
+        except Exception:
+            pass
+        await s.close()
+        return None
+
+    async def _desktop_session_for(self, pincode, url):
+        """This pincode's shared desktop session (created and located once)."""
+        lock = self.locks.setdefault("desktop:" + pincode, asyncio.Lock())
+        async with lock:
+            if pincode not in self.dsessions:
+                self.dsessions[pincode] = await self._new_desktop_session(pincode, url)
+        return self.dsessions[pincode]
+
+    async def fetch_offers(self, asin, pincode, tries=OFFER_RETRIES):
+        """Load the desktop product page for this pincode and return its "Bank Offer" and
+        "Cashback" headline amounts (see parse_offer_headlines), or None if the page could not
+        be read (the reason is kept in self.offer_errors[asin]). The mobile page no longer shows
+        these boxes, only a per-card offers widget.
+
+        When Amazon is throttling, it answers desktop pages with a stripped ~325 KB page shell
+        (header and menus, no product). That counts as a refusal: the page is asked for again
+        after a pause, on a brand-new desktop session located to the same pincode."""
+        url = f"{BASE}/dp/{asin}?th=1&psc=1"
+        reason = "not tried"
+        for attempt in range(tries):
+            if attempt:
+                await asyncio.sleep(4 * attempt + 3 * random.random())
+            fresh = attempt > 0
+            s = await (self._new_desktop_session(pincode, url) if fresh
+                       else self._desktop_session_for(pincode, url))
+            if s is None:
+                reason = "could not set location on desktop session"
+                continue
+            try:
+                async with self.dsem:
+                    self.requests += 1
+                    r = await s.get(url, timeout=TIMEOUT)
+            except Exception as e:                  # timeout, connection reset ...
+                reason = type(e).__name__
+                continue
+            finally:
+                if fresh:
+                    await s.close()
+            if r.status_code != 200 or BLOCK_PAT.search(r.text[:20000]):
+                reason = f"HTTP {r.status_code}" + (" robot check" if BLOCK_PAT.search(r.text[:20000]) else "")
+                continue
+            offers = parse_offer_headlines(r.text)
+            if offers is None:
+                reason = f"stripped desktop page ({len(r.text) // 1000} KB, no Offers row)"
+                continue
+            if pincode not in offers.get("location", ""):
+                reason = f"desktop page not rendered for {pincode}"
+                continue
+            self.offer_errors.pop(asin, None)
+            return offers
+        self.offer_errors[asin] = reason
+        return None
+
     async def warm(self, pincodes, url):
         await asyncio.gather(*(self._session_for(p, url) for _, p in pincodes), return_exceptions=True)
 
@@ -593,6 +717,20 @@ async def fetch_group(f, asin, group):
     return results
 
 
+def apply_offers(r, offers):
+    """Bank Offer column = the higher of the page's "Bank Offer" and "Cashback" headline
+    amounts (as Amazon shows them). offers None = the desktop page could not be read: the
+    value stays blank (r["offers_ok"] False) instead of falling back to another figure."""
+    r["offers_ok"] = offers is not None
+    offers = offers or {}
+    r["bank"], r["bank_card"] = offers.get("bank"), offers.get("bank_text")
+    r["cashback"], r["cashback_card"] = offers.get("cashback"), offers.get("cashback_text")
+    best = max((("bank", r["bank"]), ("cashback", r["cashback"])),
+               key=lambda kv: kv[1] if kv[1] is not None else -1)
+    r["max_offer"] = best[1]
+    r["max_offer_card"] = offers.get(best[0] + "_text") if best[1] is not None else None
+
+
 async def check_product(f, asin):
     """Mumbai -> (Bangalore, Delhi, Hyderabad in parallel) -> (all others in parallel)."""
     tried = []
@@ -610,8 +748,12 @@ async def check_product(f, asin):
                 r["oos_in"] = [t["city"] for t in tried if not t["in_stock"] and not t["error"]]
                 r["failed"] = fails()
                 r["status"] = "In Stock"
-                # longest No Cost EMI tenure from the "EMI options" popup (same session/pincode)
-                r["ncemi"] = await f.fetch_ncemi(asin, r["pincode"], r.get("emi_merchant"))
+                # longest No Cost EMI tenure from the "EMI options" popup, and the "Bank Offer" /
+                # "Cashback" boxes of the desktop page (same session/pincode)
+                r["ncemi"], offers = await asyncio.gather(
+                    f.fetch_ncemi(asin, r["pincode"], r.get("emi_merchant")),
+                    f.fetch_offers(asin, r["pincode"]))
+                apply_offers(r, offers)
                 return r
     best = next((t for t in tried if not t["error"]), tried[0])
     best = dict(best)
@@ -752,6 +894,31 @@ async def _retry_ncemi(f, out, log):
                if still else ""))
 
 
+async def _retry_offers(f, out, log):
+    """Second, slow pass for in-stock products whose desktop "Offers" row could not be read in
+    the main pass (Amazon refused the page): one or two at a time, after a pause."""
+    late = [a for a, r in out.items()
+            if r.get("status") == "In Stock" and not r.get("offers_ok") and r.get("pincode")]
+    if not late:
+        return
+    if log:
+        log(f"[Amazon] Bank Offer / Cashback not read for {len(late)} products - trying them again slowly...")
+    await asyncio.sleep(30 + 5 * random.random())     # let Amazon's throttling wear off first
+    sem = asyncio.Semaphore(OFFER_LATE_CONCURRENCY)
+
+    async def again(asin):
+        r = out[asin]
+        async with sem:
+            apply_offers(r, await f.fetch_offers(asin, r["pincode"], tries=OFFER_LATE_TRIES))
+
+    await asyncio.gather(*(again(a) for a in late), return_exceptions=True)
+    still = [a for a in late if not out[a].get("offers_ok")]
+    if log:
+        log(f"[Amazon] Bank Offer / Cashback second pass: read {len(late) - len(still)} of {len(late)}"
+            + (f"; still blank: " + ", ".join(f"{a} ({f.offer_errors.get(a)})" for a in still[:40])
+               if still else ""))
+
+
 async def _fetch_many(asins, concurrency, log):
     f = Fetcher(concurrency)
     out, done = {}, 0
@@ -769,14 +936,17 @@ async def _fetch_many(asins, concurrency, log):
             if log:
                 log(f"[Amazon {done}/{len(asins)}] {asin} {res['status']} "
                     f"{res.get('city', '') if res['status'] == 'In Stock' else ''} "
-                    f"price={res.get('price')} offer={res.get('max_offer')} coupon={res.get('coupon')}"
-                    f" ncemi={res.get('ncemi')}"
+                    f"price={res.get('price')} offer={res.get('max_offer')}"
+                    + (f" ({f.offer_errors.get(asin)})" if asin in f.offer_errors
+                       and res['status'] == 'In Stock' else "")
+                    + f" coupon={res.get('coupon')} ncemi={res.get('ncemi')}"
                     + (f" ({f.ncemi_errors.get(asin)})" if asin in f.ncemi_errors
                        and res['status'] == 'In Stock' else "")
                     + (f" | failed: {', '.join(res['failed'])}" if res.get("failed") else ""))
             out[asin] = res
 
         await asyncio.gather(*(work(a) for a in asins))
+        await _retry_offers(f, out, log)
         await _retry_ncemi(f, out, log)
     finally:
         await f.close()
