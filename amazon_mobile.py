@@ -156,16 +156,15 @@ def parse_product(html, pincode):
     if m:
         d["reviews"] = int((m.group(1) or m.group(2)).replace(",", ""))
 
-    # ---- "Offers" card strip (cashback / No Cost EMI / EMI bank-discount cards).
-    #      For each kind the card with the biggest number wins.
-    best_bank, best_cb, best_emi, best_coupon = (0, None), (0, None), 0, 0
-    best_coupon_pct = 0
+    # ---- coupon and No Cost EMI from the mobile "Offers" widget.
+    #      NOTE: the Bank Offer / Cashback figure is NOT taken from this page. Its cards are
+    #      per-bank "Max savings" amounts (e.g. "Indian Bank Credit Card | Save ₹11,000"), not
+    #      the "Bank Offer" / "Cashback" boxes the tracker reports - those come from the desktop
+    #      page (parse_offer_headlines / apply_offers).
+    best_emi, best_coupon, best_coupon_pct = 0, 0, 0
 
-    # ---- current "Offers" widget (smx-simple-*, since Dec 2026): two tabs ("with offers" /
-    #      EMI), each a carousel of cards like "Buy for ₹60,990" with one row per saving:
-    #      "Coupon discount | Save ₹2,000", "Indian Bank Credit Card | Save ₹14,000",
-    #      "Amazon Pay ICICI Bank Credit Card | Save ₹869 as cashback" or
-    #      "... | Save ₹4,000 + get ₹2,129 cashback".
+    # current widget (smx-simple-*, since Dec 2026): cards like "Buy for ₹60,990" with one row
+    # per saving, e.g. "Coupon discount | Save ₹2,000"; EMI tab headers like "₹3,777 x 6m No Cost"
     def rupees(text):
         return [float(v.replace(",", "")) for v in re.findall(r"₹\s?(\d[\d,]*(?:\.\d+)?)", text or "")]
 
@@ -191,29 +190,8 @@ def parse_product(html, pincode):
                     mp = re.search(r"(\d+(?:\.\d+)?)\s*%", savings)
                     if mp:
                         best_coupon_pct = max(best_coupon_pct, float(mp.group(1)))
-                continue
-            # "Save ₹869 as cashback" (CASHBACK row) or "Save ₹4,000 + get ₹2,129 cashback"
-            cb_m = re.search(r"₹\s?(\d[\d,]*(?:\.\d+)?)\s*(?:as\s+)?cashback", savings, re.I)
-            cashback = float(cb_m.group(1).replace(",", "")) if cb_m else 0
-            if kind == "CASHBACK" and not cashback:
-                cashback = (rupees(savings) or [0])[0]
-            if cashback:
-                if PRIME_CASHBACK and "amazon pay icici" in name.lower():
-                    # logged-out pages show the 3% non-Prime cashback; Prime members get 5%
-                    # of the "Buy for ₹X" amount in the card header
-                    base = money(header)
-                    if base:
-                        cashback = max(cashback, base * 5 // 100)
-                if cashback > best_cb[0]:
-                    best_cb = (cashback, name)
-            if kind != "CASHBACK":
-                bank_part = re.sub(r"\+?\s*(?:get\s+)?₹\s?[\d,]+(?:\.\d+)?\s*(?:as\s+)?cashback", "",
-                                   savings, flags=re.I)
-                amount = (rupees(bank_part) or [0])[0]
-                if amount > best_bank[0]:
-                    best_bank = (amount, name)
 
-    # ---- older "Offers" card strip (cardification-combo-*): only used if the page still has it
+    # older card strip (cardification-combo-*): only used if the page still has it
     for card in doc.xpath('//*[contains(@class,"smx-feature-holder")]'
                           '//*[contains(@class,"cardification-combo-swatch-card")]'):
         head_n = card.xpath('.//*[contains(@class,"a-truncate-full")]') or \
@@ -231,58 +209,22 @@ def parse_product(html, pincode):
             amount = float(m.group(1).replace(",", "")) if m else 0
             if kind == "COUPON" or name.lower() == "coupon":
                 best_coupon = max(best_coupon, amount)
-            elif kind == "CASHBACK" or (not kind and "cashback" in header.lower()):
-                if "₹" in name or not name:      # "Plus ₹1,132 cashback" line: bank is on the card
-                    mb = re.search(r"[A-Za-z ]*Bank Credit Card|[A-Za-z ]+Credit Card", clean(card))
-                    name = mb.group(0).strip() if mb else name
-                if PRIME_CASHBACK and "amazon pay icici" in name.lower():
-                    # logged-out pages show the 3% non-Prime cashback; Prime members get 5%
-                    # of the "Buy for ₹X" amount in the card header
-                    base = money(header)
-                    if base:
-                        amount = max(amount, base * 5 // 100)
-                if amount > best_cb[0]:
-                    best_cb = (amount, name)
-            else:
-                if amount > best_bank[0]:
-                    best_bank = (amount, name)
-                if kind == "NO_COST_EMI" or "no cost emi" in header.lower():
-                    mm = re.search(r"x\s*(\d+)\s*m", header, re.I)
-                    if mm:
-                        best_emi = max(best_emi, int(mm.group(1)))
+            elif kind == "NO_COST_EMI" or "no cost emi" in header.lower():
+                mm = re.search(r"x\s*(\d+)\s*m", header, re.I)
+                if mm:
+                    best_emi = max(best_emi, int(mm.group(1)))
     num = lambda v: int(v) if float(v).is_integer() else v
     if best_coupon:
         d["coupon"] = num(best_coupon)
     elif best_coupon_pct:
         d["coupon"] = f"{num(best_coupon_pct)}%"     # e.g. "5%" - turned into ₹ by the caller
-    if best_bank[0] or best_cb[0]:
-        top = max(best_bank, best_cb, key=lambda x: x[0])
-        d["max_offer"], d["max_offer_card"] = num(top[0]), top[1]
-    if best_bank[0]:
-        d["bank"], d["bank_card"] = num(best_bank[0]), best_bank[1]
-    if best_cb[0]:
-        d["cashback"], d["cashback_card"] = num(best_cb[0]), best_cb[1]
     if best_emi:
         d["emi"] = f"{best_emi}m"
 
-    # ---- older offer layout (Bank Offer / Cashback / No Cost EMI boxes) - only fills gaps
-    offers = {}
+    # ---- older offer layout ("No Cost EMI" box) - only fills the EMI gap
     for box in doc.xpath('//*[starts-with(@id,"itembox-")]'):
-        offers[box.get("id")[8:].lower()] = clean(box)
-    if not offers:  # fallback: any offer card carrying a known heading
-        for box in doc.xpath('//*[contains(@class,"offers-items") or contains(@class,"vsx__offers")]'
-                             '//*[self::li or self::div][.//h6 or .//*[contains(@class,"a-text-bold")]]'):
-            t = clean(box)
-            for key in ("bank offer", "cashback", "no cost emi"):
-                if t.lower().startswith(key) and key not in offers:
-                    offers[key.replace(" ", "")] = t
-    for key, t in offers.items():
-        if "bank" in key and d["bank"] is None:
-            d["bank"] = max_rupee(t)
-        elif "cashback" in key and d["cashback"] is None:
-            d["cashback"] = max_rupee(t)
-        elif "emi" in key and d["emi"] is None:
-            mm = re.search(r"(\d+)\s*months?", t, re.I)
+        if "emi" in box.get("id").lower() and d["emi"] is None:
+            mm = re.search(r"(\d+)\s*months?", clean(box), re.I)
             d["emi"] = f"{mm.group(1)}m" if mm else "Yes"
     if d["emi"] is None:
         emi_txt = text_of('//*[@id="inEMI_feature_div"]') + " " + text_of('//*[@id="inemi_feature_div"]')
@@ -291,10 +233,6 @@ def parse_product(html, pincode):
             d["emi"] = f"{mm.group(1)}m" if mm else "Yes"
         elif re.search(r"No Cost EMI available", html):
             d["emi"] = "Yes"
-
-    if d["max_offer"] is None:      # older layout: still report the highest of the two
-        vals = [v for v in (d["bank"], d["cashback"]) if v]
-        d["max_offer"] = max(vals) if vals else None
 
     # ---- coupon
     # only this product's own coupon blocks - sponsored/related products on the page carry
@@ -333,10 +271,12 @@ DESKTOP_HEADERS = {
     "sec-ch-ua-platform": '"Windows"',
 }
 DESKTOP_IMPERSONATE = "chrome131"   # desktop pages need a desktop browser fingerprint
-OFFER_CONCURRENCY = 4    # simultaneous desktop page requests
-OFFER_RETRIES = 3        # tries per product for the desktop page's "Offers" boxes
-OFFER_LATE_TRIES = 4     # tries per product in the slow second pass
-OFFER_LATE_CONCURRENCY = 1
+OFFER_CONCURRENCY = 3    # simultaneous desktop page requests
+OFFER_RETRIES = 1        # tries per product in the main pass (no waiting there)
+OFFER_LATE_TRIES = 3     # tries per product in the second pass
+OFFER_LATE_CONCURRENCY = 2
+OFFER_SESSION_REBUILDS = 3   # new desktop sessions per pincode after Amazon refuses one
+OFFER_BUDGET = 12 * 60   # seconds: all desktop-page work stops after this (cells stay blank)
 
 
 def parse_offer_headlines(html):
@@ -429,6 +369,8 @@ class Fetcher:
         self.offer_errors = {}  # asin -> why its "Bank Offer" / "Cashback" boxes could not be read
         self.dsessions = {}     # pincode -> desktop AsyncSession (for the "Offers" boxes) or None
         self.dsem = asyncio.Semaphore(OFFER_CONCURRENCY)   # desktop pages are throttled sooner
+        self.drebuilds = {}     # pincode -> desktop sessions replaced so far
+        self.offer_deadline = time.monotonic() + OFFER_BUDGET
 
     async def close(self):
         await asyncio.gather(*(s.close() for s in list(self.sessions.values()) +
@@ -621,31 +563,46 @@ class Fetcher:
         await s.close()
         return None
 
-    async def _desktop_session_for(self, pincode, url):
-        """This pincode's shared desktop session (created and located once)."""
+    async def _desktop_session_for(self, pincode, url, replace=None):
+        """This pincode's shared desktop session (created and located once). With `replace`
+        (a session Amazon has started refusing) it is swapped for a new one - at most
+        OFFER_SESSION_REBUILDS times per pincode, so a throttled run cannot snowball."""
         lock = self.locks.setdefault("desktop:" + pincode, asyncio.Lock())
         async with lock:
+            cur = self.dsessions.get(pincode)
+            if replace is not None and cur is replace and \
+                    self.drebuilds.get(pincode, 0) < OFFER_SESSION_REBUILDS:
+                self.drebuilds[pincode] = self.drebuilds.get(pincode, 0) + 1
+                await cur.close()
+                del self.dsessions[pincode]
             if pincode not in self.dsessions:
                 self.dsessions[pincode] = await self._new_desktop_session(pincode, url)
         return self.dsessions[pincode]
 
+    def offers_time_left(self):
+        return self.offer_deadline - time.monotonic()
+
     async def fetch_offers(self, asin, pincode, tries=OFFER_RETRIES):
         """Load the desktop product page for this pincode and return its "Bank Offer" and
         "Cashback" headline amounts (see parse_offer_headlines), or None if the page could not
-        be read (the reason is kept in self.offer_errors[asin]). The mobile page no longer shows
-        these boxes, only a per-card offers widget.
+        be read (the reason is kept in self.offer_errors[asin]). The mobile page does not show
+        these two boxes, so the desktop page is the only place to read them.
 
         When Amazon is throttling, it answers desktop pages with a stripped ~325 KB page shell
-        (header and menus, no product). That counts as a refusal: the page is asked for again
-        after a pause, on a brand-new desktop session located to the same pincode."""
+        (header and menus, no product). That counts as a refusal: the pincode's desktop session
+        is replaced (a limited number of times) and the page asked for again. All desktop work
+        stops at the OFFER_BUDGET time limit, leaving the remaining cells blank."""
         url = f"{BASE}/dp/{asin}?th=1&psc=1"
         reason = "not tried"
+        bad = None                                   # session that just got refused
         for attempt in range(tries):
+            if self.offers_time_left() <= 0:
+                reason = f"skipped: {OFFER_BUDGET // 60}-minute time limit for desktop pages reached"
+                break
             if attempt:
-                await asyncio.sleep(4 * attempt + 3 * random.random())
-            fresh = attempt > 0
-            s = await (self._new_desktop_session(pincode, url) if fresh
-                       else self._desktop_session_for(pincode, url))
+                await asyncio.sleep(2 * attempt + 2 * random.random())
+            s = await self._desktop_session_for(pincode, url, replace=bad)
+            bad = None
             if s is None:
                 reason = "could not set location on desktop session"
                 continue
@@ -656,18 +613,18 @@ class Fetcher:
             except Exception as e:                  # timeout, connection reset ...
                 reason = type(e).__name__
                 continue
-            finally:
-                if fresh:
-                    await s.close()
             if r.status_code != 200 or BLOCK_PAT.search(r.text[:20000]):
                 reason = f"HTTP {r.status_code}" + (" robot check" if BLOCK_PAT.search(r.text[:20000]) else "")
+                bad = s
                 continue
             offers = parse_offer_headlines(r.text)
             if offers is None:
                 reason = f"stripped desktop page ({len(r.text) // 1000} KB, no Offers row)"
+                bad = s
                 continue
             if pincode not in offers.get("location", ""):
                 reason = f"desktop page not rendered for {pincode}"
+                bad = s
                 continue
             self.offer_errors.pop(asin, None)
             return offers
@@ -903,7 +860,8 @@ async def _retry_offers(f, out, log):
         return
     if log:
         log(f"[Amazon] Bank Offer / Cashback not read for {len(late)} products - trying them again slowly...")
-    await asyncio.sleep(30 + 5 * random.random())     # let Amazon's throttling wear off first
+    if f.offers_time_left() > 60:
+        await asyncio.sleep(15 + 5 * random.random())  # let Amazon's throttling wear off first
     sem = asyncio.Semaphore(OFFER_LATE_CONCURRENCY)
 
     async def again(asin):
