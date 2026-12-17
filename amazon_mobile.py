@@ -159,6 +159,61 @@ def parse_product(html, pincode):
     # ---- "Offers" card strip (cashback / No Cost EMI / EMI bank-discount cards).
     #      For each kind the card with the biggest number wins.
     best_bank, best_cb, best_emi, best_coupon = (0, None), (0, None), 0, 0
+    best_coupon_pct = 0
+
+    # ---- current "Offers" widget (smx-simple-*, since Dec 2026): two tabs ("with offers" /
+    #      EMI), each a carousel of cards like "Buy for ₹60,990" with one row per saving:
+    #      "Coupon discount | Save ₹2,000", "Indian Bank Credit Card | Save ₹14,000",
+    #      "Amazon Pay ICICI Bank Credit Card | Save ₹869 as cashback" or
+    #      "... | Save ₹4,000 + get ₹2,129 cashback".
+    def rupees(text):
+        return [float(v.replace(",", "")) for v in re.findall(r"₹\s?(\d[\d,]*(?:\.\d+)?)", text or "")]
+
+    for card in doc.xpath('//*[contains(@class,"smx-simple-widget")]'
+                          '//*[contains(concat(" ", normalize-space(@class), " "), " smx-simple-card ")]'):
+        head_n = card.xpath('.//*[contains(@class,"smx-simple-header")]')
+        header = clean(head_n[0]) if head_n else ""
+        if "no cost" in header.lower():
+            mm = re.search(r"x\s*(\d+)\s*m", header, re.I)
+            if mm:
+                best_emi = max(best_emi, int(mm.group(1)))
+        for row in card.xpath('.//*[contains(concat(" ", normalize-space(@class), " "), " smx-simple-row ")]'):
+            kind = (re.search(r"smx-simple-row--(\w+)", row.get("class") or "") or [None, ""])[1]
+            title_n = row.xpath('.//*[contains(@class,"smx-simple-row-title")]')
+            name = clean(title_n[0]) if title_n else ""
+            sav_n = row.xpath('.//*[contains(@class,"smx-simple-row-savings")]')
+            savings = clean(sav_n[0]) if sav_n else clean(row)
+            if kind == "COUPON" or "coupon" in name.lower():
+                vals = rupees(savings)
+                if vals:
+                    best_coupon = max(best_coupon, vals[0])
+                else:
+                    mp = re.search(r"(\d+(?:\.\d+)?)\s*%", savings)
+                    if mp:
+                        best_coupon_pct = max(best_coupon_pct, float(mp.group(1)))
+                continue
+            # "Save ₹869 as cashback" (CASHBACK row) or "Save ₹4,000 + get ₹2,129 cashback"
+            cb_m = re.search(r"₹\s?(\d[\d,]*(?:\.\d+)?)\s*(?:as\s+)?cashback", savings, re.I)
+            cashback = float(cb_m.group(1).replace(",", "")) if cb_m else 0
+            if kind == "CASHBACK" and not cashback:
+                cashback = (rupees(savings) or [0])[0]
+            if cashback:
+                if PRIME_CASHBACK and "amazon pay icici" in name.lower():
+                    # logged-out pages show the 3% non-Prime cashback; Prime members get 5%
+                    # of the "Buy for ₹X" amount in the card header
+                    base = money(header)
+                    if base:
+                        cashback = max(cashback, base * 5 // 100)
+                if cashback > best_cb[0]:
+                    best_cb = (cashback, name)
+            if kind != "CASHBACK":
+                bank_part = re.sub(r"\+?\s*(?:get\s+)?₹\s?[\d,]+(?:\.\d+)?\s*(?:as\s+)?cashback", "",
+                                   savings, flags=re.I)
+                amount = (rupees(bank_part) or [0])[0]
+                if amount > best_bank[0]:
+                    best_bank = (amount, name)
+
+    # ---- older "Offers" card strip (cardification-combo-*): only used if the page still has it
     for card in doc.xpath('//*[contains(@class,"smx-feature-holder")]'
                           '//*[contains(@class,"cardification-combo-swatch-card")]'):
         head_n = card.xpath('.//*[contains(@class,"a-truncate-full")]') or \
@@ -198,6 +253,8 @@ def parse_product(html, pincode):
     num = lambda v: int(v) if float(v).is_integer() else v
     if best_coupon:
         d["coupon"] = num(best_coupon)
+    elif best_coupon_pct:
+        d["coupon"] = f"{num(best_coupon_pct)}%"     # e.g. "5%" - turned into ₹ by the caller
     if best_bank[0] or best_cb[0]:
         top = max(best_bank, best_cb, key=lambda x: x[0])
         d["max_offer"], d["max_offer_card"] = num(top[0]), top[1]
