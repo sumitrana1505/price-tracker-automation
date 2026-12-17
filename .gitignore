@@ -30,3 +30,6 @@ fk_ads/out/
 scratch/
 test_*.xlsx
 *_test.xlsx
+
+# FK_Stock.py debug screenshots
+fk_debug_*.png
