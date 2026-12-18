@@ -183,10 +183,25 @@ class GoogleSheetPriceTrackerBrain:
             start_col = last_used_col + 1
             logger.info(f"[{ws.title}] Creating NEW date block for '{self.date_header}' starting at Col {start_col} ({col_to_letter(start_col)})")
 
-            # Check if worksheet needs more columns
+            # Check if worksheet needs more columns (room for ~10 more days at a time, so the
+            # sheet is resized rarely - resizing needs full Editor rights on the worksheet)
             needed_cols = start_col + len(fields) - 1
             if needed_cols > ws.col_count:
-                ws.add_cols(needed_cols - ws.col_count + 10)
+                extra = needed_cols - ws.col_count + 10 * len(fields)
+                try:
+                    ws.add_cols(extra)
+                except APIError as e:
+                    if e.code != 403:
+                        raise
+                    who = getattr(getattr(self.client, "http_client", None), "auth", None)
+                    who = getattr(who, "service_account_email", "the service account")
+                    msg = (f"Google refused to add {extra} columns to '{ws.title}' (403: no permission). "
+                           f"{who} must be an Editor of the spreadsheet, and '{ws.title}' must not be "
+                           f"protected against it (Data > Protect sheets and ranges). Fix that and run again - "
+                           f"or add the columns by hand (right-click the last column > Insert columns).")
+                    logger.error(msg)
+                    gh_annotation("error", "No permission to change the sheet", msg)
+                    raise
 
             # Write Date in Row 1 and Sub-headers in Row 2
             ws.update_cell(1, start_col, self.date_header)
