@@ -125,14 +125,9 @@ class FlipkartScraper:
         'Accept-Language': 'en-IN,en;q=0.9',
     }
 
-    RETRY_PROFILES = ("chrome131", "chrome131_android", "safari17_0")
-
-    # prefetch(): products Flipkart refused are tried again in later rounds
-    ROUNDS = 3                 # first pass + 2 retry rounds
-    ROUND_PAUSE = 45           # seconds between rounds
-    STREAK_LIMIT = 12          # this many refusals in a row = Flipkart is blocking us right now
-    STREAK_PAUSE = 60          # ... then pause, start a fresh session and carry on
-    MAX_STREAK_PAUSES = 2      # per round; after that the rest of the round is skipped
+    # Every product is asked for exactly once per run: a product Flipkart refuses (403 / 429 /
+    # 5xx / timeout / empty page) is NOT checked again - its Price cell stays blank with a note.
+    # (Retrying refused products only kept Flipkart's block going and made runs take 30+ min.)
 
     def __init__(self, pincode: str = DEFAULT_PINCODE):
         self.pincode = pincode
@@ -157,56 +152,18 @@ class FlipkartScraper:
 
     def prefetch(self, urls: List[str]) -> None:
         """
-        Fetches all given Flipkart links up front, one by one, and keeps the results for scrape().
-        Products whose page could not be read (refused / blocked / timeout) are retried in up
-        to two more rounds after a pause, each with a fresh session. When Flipkart refuses many
-        products in a row the run pauses instead of burning time on certain failures.
+        Fetches all given Flipkart links up front, one by one, once each, and keeps the results
+        for scrape(). A product that comes back with any error is not checked again.
         """
         todo = [u for u in dict.fromkeys(urls) if u and u not in self._cache]
         if not todo:
             return
-        total = len(todo)
         t0 = time.time()
-        logger.info(f"[Flipkart] Fetching {total} products...")
-        for round_no in range(1, self.ROUNDS + 1):
-            if not todo:
-                break
-            if round_no > 1:
-                logger.info(f"[Flipkart] Round {round_no}: retrying {len(todo)} products Flipkart did "
-                            f"not answer, after a {self.ROUND_PAUSE}s pause...")
-                time.sleep(self.ROUND_PAUSE)
-                self._new_session()
-            failed: List[str] = []
-            streak = pauses = 0
-            for i, url in enumerate(todo):
-                data = self._scrape_live(url)
-                self._cache[url] = data
-                if not data.fetch_error:
-                    streak = 0
-                    continue
-                failed.append(url)
-                streak += 1
-                if streak < self.STREAK_LIMIT:
-                    continue
-                if pauses >= self.MAX_STREAK_PAUSES:
-                    rest = todo[i + 1:]
-                    logger.warning(f"[Flipkart] Still refused after {pauses} pauses ({data.error_msg}); "
-                                   f"skipping the other {len(rest)} products this round.")
-                    for u in rest:
-                        self._cache[u] = ProductScrapedData(channel="Flipkart", url=u, in_stock=False,
-                                                            fetch_error=True, error_msg=data.error_msg)
-                    failed.extend(rest)
-                    break
-                pauses += 1
-                logger.warning(f"[Flipkart] {streak} products refused in a row ({data.error_msg}); "
-                               f"pausing {self.STREAK_PAUSE}s with a fresh session...")
-                time.sleep(self.STREAK_PAUSE)
-                self._new_session()
-                streak = 0
-            logger.info(f"[Flipkart] Round {round_no}: {len(todo) - len(failed)} of {len(todo)} fetched")
-            todo = failed
-        ok = sum(1 for u in dict.fromkeys(urls) if u in self._cache and not self._cache[u].fetch_error)
-        logger.info(f"[Flipkart] Fetched {ok} of {total} products in {time.time() - t0:.0f}s")
+        logger.info(f"[Flipkart] Fetching {len(todo)} products (one try each, no rechecks)...")
+        for url in todo:
+            self._cache[url] = self._scrape_live(url)
+        ok = sum(1 for u in todo if not self._cache[u].fetch_error)
+        logger.info(f"[Flipkart] Fetched {ok} of {len(todo)} products in {time.time() - t0:.0f}s")
 
     def failure_report(self, urls: List[str]) -> Tuple[int, int, Dict[str, int]]:
         """(products, not fetched, {reason: count}) for the given links."""
@@ -226,35 +183,18 @@ class FlipkartScraper:
 
         resp = None
         last_exc = ""
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                if curl_requests:
-                    if attempt == 1:
-                        resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT, impersonate="chrome120")
-                    else:
-                        # A refused request is retried as a different browser on a brand-new
-                        # session (no cookies of the refused one); the browser profile supplies
-                        # its own matching User-Agent.
-                        profile = self.RETRY_PROFILES[(attempt - 2) % len(self.RETRY_PROFILES)]
-                        self.session = curl_requests.Session(impersonate=profile)
-                        resp = self.session.get(url, headers={'Accept-Language': 'en-IN,en;q=0.9'},
-                                                timeout=REQUEST_TIMEOUT, impersonate=profile)
-                else:
-                    resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT)
-
-                if resp.status_code == 200:
-                    break
-                elif resp.status_code == 404:
-                    data.in_stock = False
-                    data.error_msg = "Product 404 Not Found"
-                    return data
-                elif attempt < MAX_RETRIES:
-                    # 403 / 429 / 5xx: Flipkart is refusing or throttling us - wait before retrying
-                    time.sleep(attempt * 3 + random.uniform(0, 2))
-            except Exception as e:
-                last_exc = type(e).__name__
-                logger.warning(f"[Flipkart] Attempt {attempt} failed for {url}: {e}")
-                time.sleep(attempt * 1.5)
+        try:                                    # one request - no retry on any error
+            if curl_requests:
+                resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT, impersonate="chrome120")
+            else:
+                resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT)
+        except Exception as e:
+            last_exc = type(e).__name__
+            logger.warning(f"[Flipkart] Request failed for {url}: {e}")
+        if resp is not None and resp.status_code == 404:
+            data.in_stock = False
+            data.error_msg = "Product 404 Not Found"
+            return data
 
         if not resp or resp.status_code != 200:
             # Flipkart refused / never answered: NOT an out-of-stock product

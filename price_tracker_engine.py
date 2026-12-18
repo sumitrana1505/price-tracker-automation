@@ -471,8 +471,11 @@ def main():
             # make the GitHub run show as failed instead of ending green with empty rows
             sys.exit("Today's block could not be fully written to the Google Sheet - see the error above.")
         if gsheet_brain.channel_failed:
-            # make the GitHub run show as failed instead of ending green with empty cells
-            sys.exit("No Flipkart product could be fetched - see the error above.")
+            # Flipkart refused every product (e.g. it is blocking GitHub's servers today). The rest
+            # of the block was written and the Flipkart cells carry a note, so the run does not
+            # fail for this - the "Flipkart not fetched" error box on the run page says so.
+            logger.error("No Flipkart product could be fetched today - see the error above. "
+                         "Everything else was written to the sheet.")
         return
 
     target_file = args.file or resolve_default_file()
