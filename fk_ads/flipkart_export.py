@@ -55,6 +55,19 @@ def load_state():
     raise LoginExpired("No saved Flipkart login. Run:  python save_login.py")
 
 
+def session_info(state):
+    """Which saved session this is, for the public log (dates only, no cookie values):
+    the login cookie lives 30 days, so its expiry tells when save_login.py was run."""
+    if not state:
+        return "no saved session in use"
+    exp = next((c.get("expires", -1) for c in state.get("cookies", []) if c.get("name") == "BSS_SID"), -1)
+    if not exp or exp < 0:
+        return "saved session has no login cookie (BSS_SID) - run save_login.py again"
+    end = datetime.fromtimestamp(exp, ZoneInfo("Asia/Kolkata"))
+    saved = end - timedelta(days=30)
+    return f"saved session from about {saved:%d %b %H:%M} IST, valid until {end:%d %b %Y}"
+
+
 def _on_login_page(page):
     return "/login" in page.url or page.locator("input[type='password']:visible").count() > 0
 
@@ -84,7 +97,8 @@ def _wait_dashboard_or_login(page, accounts, seconds=90):
         return ""
 
 
-def _ensure_signed_in(page, accounts, log):
+def _ensure_signed_in(page, accounts, log, state=None):
+    log(f"Login: {session_info(state)}")
     page.goto(HOME, wait_until="domcontentloaded", timeout=90_000)
     seen = _wait_dashboard_or_login(page, accounts)
     if seen == "dashboard":
@@ -101,7 +115,7 @@ def _ensure_signed_in(page, accounts, log):
         return
     email, pwd = os.environ.get("FLIPKART_ADS_EMAIL", ""), os.environ.get("FLIPKART_ADS_PASSWORD", "")
     if not (email and pwd):
-        raise LoginExpired("Flipkart Ads asked for sign-in - the saved session is no longer accepted. "
+        raise LoginExpired(f"Flipkart Ads asked for sign-in ({session_info(state)}) - it is not accepted. "
                            "Add the FLIPKART_ADS_EMAIL and FLIPKART_ADS_PASSWORD secrets (automatic "
                            "sign-in), or run save_login.py again and update FLIPKART_ADS_STORAGE_STATE.")
     log("Saved session not accepted - signing in with FLIPKART_ADS_EMAIL / FLIPKART_ADS_PASSWORD")
@@ -114,8 +128,9 @@ def _ensure_signed_in(page, accounts, log):
     try:
         page.wait_for_function(js, arg=accounts, timeout=90_000, polling=1000)
     except PWTimeout:
-        raise LoginExpired("Sign-in with FLIPKART_ADS_EMAIL / FLIPKART_ADS_PASSWORD did not reach the "
-                           "dashboard (wrong password, OTP or CAPTCHA?): " + page_state(page))
+        raise LoginExpired(f"Saved login not accepted ({session_info(state)}), and sign-in with "
+                           "FLIPKART_ADS_EMAIL / FLIPKART_ADS_PASSWORD did not reach the dashboard "
+                           "(wrong password, OTP or CAPTCHA?): " + page_state(page))
     log("Signed in with email / password")
 
 
@@ -278,7 +293,7 @@ def download_reports(day: date, cfg, headless=True, log=print):
         page = ctx.new_page()
         step = "sign in"
         try:
-            _ensure_signed_in(page, cfg["accounts"], log)
+            _ensure_signed_in(page, cfg["accounts"], log, state)
             for n, account in enumerate(cfg["accounts"], start=1):
                 step = f"switch to account {n}"
                 _dismiss_tours(page, log)
