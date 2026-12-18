@@ -104,6 +104,18 @@ def label_date(label: str):
     return None
 
 
+def button_day(text: str):
+    """The single day the date-range button shows, or None when it shows a range or nothing."""
+    s = re.sub(r"^[^:]*:\s*", "", re.sub(r"\s+", " ", text or "")).strip()
+    if re.search(r"[-–—]|\bto\b", s, re.I) or len(re.findall(r"\d{4}", s)) != 1:
+        return None
+    d = label_date(s)
+    # every number in the text must belong to that one date (no "1 12 Nov 2026" style ranges)
+    if d and sorted(int(n) for n in re.findall(r"\d+", s)) == sorted([d.day, d.year]):
+        return d
+    return None
+
+
 # visible aria-labelled things inside a calendar grid (not the date-range button itself)
 _CAL_LABELS_JS = """() => Array.from(document.querySelectorAll(
       'td[aria-label], [role=gridcell][aria-label], table [aria-label], [role=grid] [aria-label]'))
@@ -143,8 +155,9 @@ def _set_date(page, date_btn, day: date, log):
     """Pick a single day in the date-range picker and confirm the button shows it."""
     want = f"{day:%b} {day.day}, {day.year}"                     # Nov 12, 2026
     shown = lambda: re.sub(r"\s+", " ", date_btn.inner_text())
-    # exactly "Date range: Nov 12, 2026" - a range such as "Nov 1 - Nov 12, 2026" must NOT pass
-    single = lambda: re.sub(r"^[^:]*:\s*", "", shown()).strip() == want
+    # exactly one day: "Date range: Nov 12, 2026" or "Date range: 12 Nov 2026";
+    # a range such as "Nov 1 - Nov 12, 2026" / "1 Nov 2026 - 12 Nov 2026" must NOT pass
+    single = lambda: button_day(shown()) == day
     if single():
         log(f"Date range already: {shown()}")
         return
