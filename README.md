@@ -116,3 +116,17 @@ Once the GitHub Secrets are added:
 - It pulls the sheet from Google Drive, scrapes all prices, updates the 6-column block, writes back to Google Drive, and saves a backup in GitHub.
 - **Your laptop does not need to be on or connected to the internet.**
 - You can also manually trigger a run anytime by going to **Actions** -> **Daily Cloud Price Tracker** -> **Run workflow**.
+
+### When Flipkart refuses GitHub's servers (blank Flipkart rows)
+Flipkart sometimes answers every request from GitHub's cloud servers with **HTTP 429**, which leaves
+the Flipkart rows of the day's block blank (with a note on each Price cell). The tracker handles this:
+- Each Flipkart page is tried three ways: the normal page, Flipkart's `dl.flipkart.com` host, and a
+  headless Chrome. A way that fails on the first 6 products is switched off for the run, so a blocked
+  day stays quick.
+- **Competitor Price Monitoring** and **Secondary_Competitor** run twice more each day
+  (12:30 PM and 5:30 PM IST for the first, 1:00 PM and 6:00 PM IST for the second). These retry runs
+  fetch **only the rows whose Price is still blank** for today and leave every other cell as it is.
+  You can do the same by hand: **Run workflow** with **Only fill rows whose Price is still blank** ticked.
+- A re-run never wipes a value an earlier run of the same day already wrote.
+- If GitHub stays blocked for long, add the optional secret `FLIPKART_PROXY` (an Indian HTTP proxy,
+  e.g. `http://user:pass@host:port`): every Flipkart request then goes through it.

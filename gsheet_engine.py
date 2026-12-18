@@ -144,9 +144,12 @@ def get_gspread_client() -> Optional[gspread.Client]:
 class GoogleSheetPriceTrackerBrain:
     """Automates daily price fetching directly inside a Google Sheet"""
 
-    def __init__(self, spreadsheet_id: str, date_header: Optional[str] = None):
+    def __init__(self, spreadsheet_id: str, date_header: Optional[str] = None, only_missing: bool = False):
         self.spreadsheet_id = spreadsheet_id
         self.date_header = date_header or format_today_header()
+        # only_missing: fetch only the products whose Price cell in today's block is still blank
+        # (the retry runs later in the day); every other row of the block is left as it is.
+        self.only_missing = only_missing
         self.client = get_gspread_client()
         self.fk_scraper = FlipkartScraper()
         self.channel_failed = False     # True when a whole channel could not be fetched
@@ -315,19 +318,30 @@ class GoogleSheetPriceTrackerBrain:
             return [gspread.Cell(r, col[f], vals.get(f, "")) for f in fields]
 
         cells_to_update = []
-        today_prices = {}       # row -> price fetched today (numbers only, no OOS)
+        today_prices = {}       # row -> today's price (numbers only, no OOS)
         filled_rows = []        # rows that get a Price or 'OOS' today (checked after the write)
         not_fetched = {}        # row -> (channel, reason) for products that could not be read
+        kept_rows = []          # rows whose Price from an earlier run today was kept as it is
         oos_count = 0
         processed_count = 0
         success_count = 0
         fail_count = 0
         t0 = time.time()
 
+        def existing_price(r: int) -> str:
+            """Today's Price cell of row r as the sheet holds it now (an earlier run today)."""
+            row_vals = all_rows[r - 1] if (r - 1) < len(all_rows) else []
+            return str(row_vals[col_price - 1]).strip() if len(row_vals) >= col_price else ""
+
+        if self.only_missing:
+            blank = sum(1 for r in active_row_indices if not existing_price(r))
+            logger.info(f"[{ws.title}] Fill-missing run: only the {blank} rows whose Price for "
+                        f"'{self.date_header}' is still blank are fetched.")
+
         # Fetch every Amazon product of this sheet concurrently up front (mobile site,
         # Mumbai -> Bangalore/Delhi/Hyderabad -> remaining pincodes). The loop below then
         # only reads the stored results.
-        # Flipkart products are fetched up front as well, with retry rounds for refused ones.
+        # Flipkart products are fetched up front as well (one pass, with fallback ways).
         amazon_links = []
         flipkart_links = []
         counted = 0
@@ -336,6 +350,8 @@ class GoogleSheetPriceTrackerBrain:
             ch_l = row_data[COL_CHANNEL - 1].strip().lower() if len(row_data) >= COL_CHANNEL else ""
             lnk = row_data[COL_LINK - 1].strip() if len(row_data) >= COL_LINK else ""
             if not lnk.startswith("http"):
+                continue
+            if self.only_missing and existing_price(r):
                 continue
             if test_limit and counted >= test_limit:
                 break
@@ -359,6 +375,14 @@ class GoogleSheetPriceTrackerBrain:
                 continue
 
             nep_formula = f"=IFERROR({col_price_letter}{r}-{col_bank_letter}{r}-{col_coupon_letter}{r},0)"
+            earlier = existing_price(r)
+
+            if self.only_missing and (earlier or not link.startswith("http")):
+                if earlier:             # already filled earlier today: leave the row alone
+                    kept_rows.append(r)
+                    if to_number(earlier) is not None:
+                        today_prices[r] = to_number(earlier)
+                continue
 
             if not link or not link.startswith("http"):
                 cells_to_update.extend(block_cells(r, coupon=0, nep=nep_formula))
@@ -412,6 +436,13 @@ class GoogleSheetPriceTrackerBrain:
                     f"Rating: {scraped.rating} ({scraped.rating_count or 0})"
                 )
                 success_count += 1
+            elif scraped and getattr(scraped, "fetch_error", False) and earlier:
+                # could not be read now, but an earlier run today did read it: keep that
+                # (a re-run must never wipe data that is already in today's block)
+                kept_rows.append(r)
+                if to_number(earlier) is not None:
+                    today_prices[r] = to_number(earlier)
+                logger.warning(f"  [FETCH ERROR] {scraped.error_msg} - kept the value from an earlier run today ({earlier})")
             elif scraped and getattr(scraped, "fetch_error", False):
                 # could not be fetched at any pincode (blocked / timeout): leave the price
                 # blank instead of writing a false 'OOS'
@@ -501,8 +532,11 @@ class GoogleSheetPriceTrackerBrain:
                        "; Price left blank with a note on the cell)") if not_fetched else "0 not fetched"
             check = (f"Read back from the sheet: {len(filled_rows) - len(missing)} of {len(filled_rows)} "
                      f"Price/OOS cells present" + (f", MISSING rows {missing[:20]}" if missing else "") + ".")
-            summary = (f"[{ws.title}] {self.date_header}: {processed_count} rows with a product link - "
-                       f"{success_count} prices, {oos_count} OOS, {nf_text}. {check}")
+            kept_text = (f" {len(kept_rows)} rows already filled by an earlier run today were kept as they were."
+                         if kept_rows else "")
+            what = "blank rows fetched (fill-missing run)" if self.only_missing else "rows with a product link"
+            summary = (f"[{ws.title}] {self.date_header}: {processed_count} {what} - "
+                       f"{success_count} prices, {oos_count} OOS, {nf_text}. {check}{kept_text}")
             logger.info(summary)
             level = "error" if missing else ("warning" if not_fetched else "notice")
             gh_annotation(level, "Sheet update", summary)

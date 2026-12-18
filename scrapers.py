@@ -125,13 +125,29 @@ class FlipkartScraper:
         'Accept-Language': 'en-IN,en;q=0.9',
     }
 
-    # Every product is asked for exactly once per run: a product Flipkart refuses (403 / 429 /
-    # 5xx / timeout / empty page) is NOT checked again - its Price cell stays blank with a note.
-    # (Retrying refused products only kept Flipkart's block going and made runs take 30+ min.)
+    # A product page is asked for in up to three ways, in this order, until one gives a page
+    # with product data:
+    #   "www"     - the normal desktop page (curl_cffi, Chrome fingerprint)
+    #   "dl"      - the same page via Flipkart's dl.flipkart.com host, as an Android browser
+    #   "browser" - a real headless Chromium (Playwright), when it is installed
+    # Flipkart sometimes refuses every request from GitHub's servers (HTTP 429 on all products,
+    # e.g. 18 Dec): a way that has failed on the first BREAKER_AFTER products it was tried on,
+    # without a single success, is switched off for the rest of the run, so a blocked day does
+    # not make the run take long. Every product still gets exactly one pass.
+    # FLIPKART_PROXY (optional, e.g. http://user:pass@host:port - an Indian proxy) sends every
+    # Flipkart request through that proxy: the dependable fix when GitHub's IPs are blocked.
+    METHODS = ("www", "dl", "browser")
+    BREAKER_AFTER = 6
+    BROWSER_TIMEOUT_MS = 45000
 
     def __init__(self, pincode: str = DEFAULT_PINCODE):
         self.pincode = pincode
         self._cache: Dict[str, ProductScrapedData] = {}
+        self.proxy = os.getenv("FLIPKART_PROXY", "").strip() or None
+        self._stats = {m: [0, 0] for m in self.METHODS}     # method -> [ok, failed]
+        self._disabled: Dict[str, str] = {}                  # method -> why it was switched off
+        self._dl_session = None
+        self._pw = self._browser = self._page = None
         self._new_session()
 
     def _new_session(self):
@@ -140,6 +156,96 @@ class FlipkartScraper:
         else:
             self.session = requests.Session()
             self.session.headers.update(self.HEADERS)
+        if self.proxy:
+            self.session.proxies = {"http": self.proxy, "https": self.proxy}
+
+    # ---- the ways of fetching a page; each returns (HTTP status or None, page text or "", error)
+
+    @staticmethod
+    def _clean_url(url: str) -> str:
+        """Product URL without the search-tracking parameters (keeps pid / lid)."""
+        from urllib.parse import urlparse, parse_qs, urlencode
+        p = urlparse(url)
+        q = parse_qs(p.query)
+        keep = {k: q[k][0] for k in ("pid", "lid", "marketplace") if k in q}
+        return f"https://www.flipkart.com{p.path}" + (f"?{urlencode(keep)}" if keep else "")
+
+    def _get_www(self, url: str) -> Tuple[Optional[int], str, str]:
+        if curl_requests:
+            resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT, impersonate="chrome120")
+        else:
+            resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT)
+        return resp.status_code, resp.text if resp.status_code == 200 else "", ""
+
+    def _get_dl(self, url: str) -> Tuple[Optional[int], str, str]:
+        if not curl_requests:
+            return None, "", "curl_cffi not installed"
+        if self._dl_session is None:
+            self._dl_session = curl_requests.Session(impersonate="chrome131_android")
+            if self.proxy:
+                self._dl_session.proxies = {"http": self.proxy, "https": self.proxy}
+        dl_url = self._clean_url(url).replace("https://www.flipkart.com/", "https://dl.flipkart.com/dl/", 1)
+        resp = self._dl_session.get(dl_url, headers={"Accept-Language": "en-IN,en;q=0.9"},
+                                    timeout=REQUEST_TIMEOUT)
+        return resp.status_code, resp.text if resp.status_code == 200 else "", ""
+
+    def _get_browser(self, url: str) -> Tuple[Optional[int], str, str]:
+        if self._page is None:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError:
+                return None, "", "playwright not installed"
+            self._pw = sync_playwright().start()
+            launch = {"headless": True, "args": ["--disable-blink-features=AutomationControlled"]}
+            if self.proxy:
+                launch["proxy"] = {"server": self.proxy}
+            try:
+                self._browser = self._pw.chromium.launch(**launch)
+            except Exception as e:          # browser not downloaded (playwright install chromium)
+                self.close()
+                return None, "", f"no browser ({type(e).__name__})"
+            ctx = self._browser.new_context(locale="en-IN", viewport={"width": 1366, "height": 900})
+            ctx.route("**/*", lambda route: route.abort()
+                      if route.request.resource_type in ("image", "media", "font") else route.continue_())
+            self._page = ctx.new_page()
+        resp = self._page.goto(self._clean_url(url), wait_until="domcontentloaded",
+                               timeout=self.BROWSER_TIMEOUT_MS)
+        if resp is None:
+            return None, "", "no response"
+        # the HTML exactly as served (holds window.__INITIAL_STATE__); fall back to the DOM
+        try:
+            text = resp.text()
+        except Exception:
+            text = self._page.content()
+        return resp.status, text if resp.status == 200 else "", ""
+
+    def close(self) -> None:
+        """Shuts the headless browser down, if one was started."""
+        for obj, how in ((self._browser, "close"), (self._pw, "stop")):
+            try:
+                if obj is not None:
+                    getattr(obj, how)()
+            except Exception:
+                pass
+        self._pw = self._browser = self._page = None
+
+    def _method_failed(self, method: str, why: str) -> None:
+        ok, failed = self._stats[method]
+        self._stats[method][1] = failed + 1
+        if ok == 0 and failed + 1 >= self.BREAKER_AFTER and method not in self._disabled:
+            self._disabled[method] = why
+            logger.warning(f"[Flipkart] '{method}' failed on the first {failed + 1} products ({why}) - "
+                           f"not using it for the rest of this run.")
+            if method == "browser":
+                self.close()
+
+    def method_summary(self) -> str:
+        parts = []
+        for m in self.METHODS:
+            ok, failed = self._stats[m]
+            if ok or failed:
+                parts.append(f"{m} {ok} ok/{failed} failed" + (" (switched off)" if m in self._disabled else ""))
+        return ", ".join(parts) or "nothing fetched"
 
     def scrape(self, url: str, model: str = "") -> ProductScrapedData:
         """Result for one product: from prefetch() when it was fetched there, else fetched now."""
@@ -159,11 +265,16 @@ class FlipkartScraper:
         if not todo:
             return
         t0 = time.time()
-        logger.info(f"[Flipkart] Fetching {len(todo)} products (one try each, no rechecks)...")
-        for url in todo:
-            self._cache[url] = self._scrape_live(url)
+        logger.info(f"[Flipkart] Fetching {len(todo)} products"
+                    + (" through FLIPKART_PROXY" if self.proxy else "") + "...")
+        try:
+            for url in todo:
+                self._cache[url] = self._scrape_live(url)
+        finally:
+            self.close()
         ok = sum(1 for u in todo if not self._cache[u].fetch_error)
-        logger.info(f"[Flipkart] Fetched {ok} of {len(todo)} products in {time.time() - t0:.0f}s")
+        logger.info(f"[Flipkart] Fetched {ok} of {len(todo)} products in {time.time() - t0:.0f}s "
+                    f"({self.method_summary()})")
 
     def failure_report(self, urls: List[str]) -> Tuple[int, int, Dict[str, int]]:
         """(products, not fetched, {reason: count}) for the given links."""
@@ -181,34 +292,44 @@ class FlipkartScraper:
         # Jitter delay before request
         time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
-        resp = None
-        last_exc = ""
-        try:                                    # one request - no retry on any error
-            if curl_requests:
-                resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT, impersonate="chrome120")
-            else:
-                resp = self.session.get(url, headers=self.HEADERS, timeout=REQUEST_TIMEOUT)
-        except Exception as e:
-            last_exc = type(e).__name__
-            logger.warning(f"[Flipkart] Request failed for {url}: {e}")
-        if resp is not None and resp.status_code == 404:
-            data.in_stock = False
-            data.error_msg = "Product 404 Not Found"
-            return data
+        getters = {"www": self._get_www, "dl": self._get_dl, "browser": self._get_browser}
+        errors: List[str] = []
+        for method in self.METHODS:
+            if method in self._disabled:
+                continue
+            try:
+                status, text, err = getters[method](url)
+            except Exception as e:
+                status, text, err = None, "", type(e).__name__
+                logger.warning(f"[Flipkart] {method}: request failed for {url}: {e}")
+            if status == 404:
+                self._stats[method][0] += 1           # Flipkart answered: the way works
+                data.in_stock = False
+                data.error_msg = "Product 404 Not Found"
+                return data
+            if status != 200:
+                why = f"HTTP {status}" if status is not None else f"No response ({err or 'unknown'})"
+                errors.append(f"{method}: {why}")
+                self._method_failed(method, why)
+                continue
+            parsed = self._parse_page(text, url, copy.copy(data))
+            if parsed.price is None and parsed.rating is None and parsed.in_stock:
+                # page came back but holds no product data (block / captcha / error page)
+                why = parsed.error_msg or "page had no product data"
+                errors.append(f"{method}: {why}")
+                self._method_failed(method, why)
+                continue
+            self._stats[method][0] += 1
+            if method != "www":
+                logger.info(f"[Flipkart] read via '{method}' ({'; '.join(errors) or 'www switched off'})")
+            return parsed
 
-        if not resp or resp.status_code != 200:
-            # Flipkart refused / never answered: NOT an out-of-stock product
-            data.in_stock = False
-            data.fetch_error = True
-            data.error_msg = f"HTTP {resp.status_code}" if resp is not None else f"No response ({last_exc or 'unknown'})"
-            return data
-
-        data = self._parse_page(resp.text, url, data)
-        if data.price is None and data.rating is None and data.in_stock:
-            # page came back but holds no product data (block / captcha / error page)
-            data.fetch_error = True
-            data.in_stock = False
-            data.error_msg = data.error_msg or "page had no product data"
+        # Flipkart refused / never answered in every way: NOT an out-of-stock product.
+        # The reason shown is the first way's (normally the plain page request).
+        data.in_stock = False
+        data.fetch_error = True
+        data.error_msg = (errors[0].split(": ", 1)[1] if errors else
+                          "skipped: " + "; ".join(f"{m} {w}" for m, w in self._disabled.items()))
         return data
 
     def _parse_page(self, page_text: str, url: str, data: ProductScrapedData) -> ProductScrapedData:
@@ -335,6 +456,16 @@ class FlipkartScraper:
         except Exception:
             pass
 
+        # A product that is not on sale ("Notify Me", sold out, coming soon) shows every price
+        # as 0: that is an out-of-stock product, not a price of Rs.0.
+        if not data.price:
+            data.price = None
+            if data.in_stock and re.search(r'Notify Me|Sold Out|Coming Soon|Currently Unavailable',
+                                           page_text, re.I):
+                data.in_stock = False
+            elif data.in_stock and data.rating is not None:
+                data.in_stock = False       # real product page (it has ratings) without a price
+
         return data
 
     def _parse_flipkart_html_fallback(self, html_text: str, data: ProductScrapedData):
@@ -426,7 +557,11 @@ def report_flipkart_failures(fk: "FlipkartScraper", urls: List[str], sheet_title
     why = ", ".join(f"{k} x{v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
     whole = failed == total
     text = (f"[{sheet_title}] Flipkart: {failed} of {total} products could not be fetched ({why}). "
-            f"Their Price cells were left blank, not marked OOS.")
+            f"Their Price cells were left blank (or kept from an earlier run today), not marked OOS. "
+            f"Ways tried: {fk.method_summary()}.")
+    if whole and not fk.proxy:
+        text += (" Flipkart is refusing GitHub's servers: the retry runs later today fill only the "
+                 "blank rows; for a lasting fix set the FLIPKART_PROXY secret (an Indian proxy).")
     (logger.error if whole else logger.warning)(text)
     if os.getenv("GITHUB_ACTIONS"):
         print(f"::{'error' if whole else 'warning'} title=Flipkart not fetched::{text}", flush=True)

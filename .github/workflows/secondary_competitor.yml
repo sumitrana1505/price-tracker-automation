@@ -4,6 +4,9 @@ on:
   schedule:
     # Runs daily at 03:30 UTC (09:00 AM IST)
     - cron: '30 3 * * *'
+    # Retry: fills only the rows still blank in today's block (e.g. Flipkart refused GitHub earlier)
+    - cron: '30 7 * * *'
+    - cron: '30 12 * * *'
   workflow_dispatch:
     inputs:
       custom_date:
@@ -14,11 +17,19 @@ on:
         description: 'Limit number of products (leave blank to run all)'
         required: false
         default: ''
+      only_missing:
+        description: 'Only fill rows whose Price is still blank today (keep everything else)'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   track-secondary-competitor:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    concurrency:
+      group: secondary-competitor
+      cancel-in-progress: false
     permissions:
       contents: write
 
@@ -37,6 +48,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Install Chromium (fallback for Flipkart pages)
+        continue-on-error: true
+        run: |
+          for i in 1 2 3; do python -m playwright install --with-deps chromium && break; echo "Retrying browser install..."; sleep 20; done
+
       - name: Execute Secondary Competitor Brain
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
@@ -44,6 +60,8 @@ jobs:
           GDRIVE_FILE_ID: ${{ secrets.GDRIVE_FILE_ID }}
           CUSTOM_DATE: ${{ github.event.inputs.custom_date }}
           TEST_LIMIT: ${{ github.event.inputs.test_limit }}
+          ONLY_MISSING: ${{ (github.event_name == 'schedule' && github.event.schedule != '30 3 * * *') || github.event.inputs.only_missing == 'true' }}
+          FLIPKART_PROXY: ${{ secrets.FLIPKART_PROXY }}
           TARGET_SHEET: 'Secondary_Competitor'
         run: |
           python price_tracker_engine.py

@@ -286,6 +286,10 @@ class PriceTrackerBrain:
                     f"Rating: {scraped_data.rating} ({scraped_data.rating_count or 0})"
                 )
                 success_count += 1
+            elif scraped_data and getattr(scraped_data, "fetch_error", False) and existing_price not in (None, ""):
+                # could not be read now, but an earlier run today did: keep what is there
+                logger.warning(f"  [FETCH ERROR] {scraped_data.error_msg} - kept the value from an earlier run today")
+                fail_count += 1
             elif scraped_data and getattr(scraped_data, "fetch_error", False):
                 # could not be fetched at any pincode (blocked / timeout): leave the price
                 # blank instead of writing a false 'OOS'
@@ -419,7 +423,9 @@ def main():
     parser.add_argument("--file", default=None, help="Path to PriceTracker Excel file")
     parser.add_argument("--date", default=None, help="Custom date header (e.g. '16th - Oct')")
     parser.add_argument("--test", type=int, default=None, help="Run test on first N products")
-    parser.add_argument("--skip-existing", action="store_true", help="Skip rows that already have price data")
+    parser.add_argument("--skip-existing", "--only-missing", dest="skip_existing", action="store_true",
+                        help="Fetch only rows whose Price for the date is still blank (retry runs); "
+                             "also set by ONLY_MISSING=true")
     parser.add_argument("--sync-gdrive", action="store_true", help="Download from and upload back to Google Drive")
     parser.add_argument("--gsheet", default=None, help="Direct Google Sheet Spreadsheet ID")
     parser.add_argument("--sheet", default=None, help="Specific sheet name to process (or 'all')")
@@ -431,6 +437,8 @@ def main():
     # Strip any accidental wrapping quotes
     target_date = target_date.strip().strip("'\"") if target_date else format_today_header()
     
+    only_missing = args.skip_existing or os.getenv("ONLY_MISSING", "").strip().lower() in ("1", "true", "yes")
+
     test_limit = args.test
     if test_limit is None and os.getenv("TEST_LIMIT"):
         try:
@@ -464,8 +472,11 @@ def main():
         logger.info(f"  Target Sheet(s): {target_sheets}")
         if test_limit:
             logger.info(f"  Test Limit: {test_limit} products")
+        if only_missing:
+            logger.info("  Mode: fill missing rows only (rows already filled today are left as they are)")
         logger.info("=" * 60)
-        gsheet_brain = GoogleSheetPriceTrackerBrain(spreadsheet_id=spreadsheet_id, date_header=target_date)
+        gsheet_brain = GoogleSheetPriceTrackerBrain(spreadsheet_id=spreadsheet_id, date_header=target_date,
+                                                    only_missing=only_missing)
         gsheet_brain.run(target_sheets=target_sheets, test_limit=test_limit)
         if gsheet_brain.write_failed:
             # make the GitHub run show as failed instead of ending green with empty rows
@@ -496,7 +507,7 @@ def main():
         gdrive.download_file(target_file)
 
     brain = PriceTrackerBrain(file_path=target_file, date_header=target_date)
-    brain.execute(sheet_names=target_sheets, test_limit=test_limit, skip_existing=args.skip_existing)
+    brain.execute(sheet_names=target_sheets, test_limit=test_limit, skip_existing=only_missing)
 
     if args.sync_gdrive and gdrive.is_configured():
         logger.info("Uploading updated workbook to Google Drive...")
