@@ -325,11 +325,12 @@ class FlipkartScraper:
             return parsed
 
         # Flipkart refused / never answered in every way: NOT an out-of-stock product.
-        # The reason shown is the first way's (normally the plain page request).
+        # The reason shown is the first way's (normally the plain page request); once every way
+        # is switched off, it is the reason the first way was switched off for.
         data.in_stock = False
         data.fetch_error = True
         data.error_msg = (errors[0].split(": ", 1)[1] if errors else
-                          "skipped: " + "; ".join(f"{m} {w}" for m, w in self._disabled.items()))
+                          next(iter(self._disabled.values()), "unknown error"))
         return data
 
     def _parse_page(self, page_text: str, url: str, data: ProductScrapedData) -> ProductScrapedData:
@@ -560,8 +561,9 @@ def report_flipkart_failures(fk: "FlipkartScraper", urls: List[str], sheet_title
             f"Their Price cells were left blank (or kept from an earlier run today), not marked OOS. "
             f"Ways tried: {fk.method_summary()}.")
     if whole and not fk.proxy:
-        text += (" Flipkart is refusing GitHub's servers: the retry runs later today fill only the "
-                 "blank rows; for a lasting fix set the FLIPKART_PROXY secret (an Indian proxy).")
+        text += (" Flipkart is refusing GitHub's servers. To fill these rows now, double-click "
+                 "fill_blanks_local.bat on a PC in India (fills only blank rows). The retry runs later "
+                 "today try again; for a lasting cloud fix set the FLIPKART_PROXY secret (an Indian proxy).")
     (logger.error if whole else logger.warning)(text)
     if os.getenv("GITHUB_ACTIONS"):
         print(f"::{'error' if whole else 'warning'} title=Flipkart not fetched::{text}", flush=True)

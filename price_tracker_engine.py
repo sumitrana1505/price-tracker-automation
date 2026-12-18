@@ -433,6 +433,10 @@ def main():
 
     # Read from CLI flags or environment variables
     spreadsheet_id = args.gsheet or os.getenv("GSHEET_SPREADSHEET_ID")
+    if not spreadsheet_id and os.path.exists("sheet_id.txt"):
+        # local runs (fill_blanks_local.bat): the Google Sheet ID kept in sheet_id.txt (git-ignored)
+        with open("sheet_id.txt", encoding="utf-8") as f:
+            spreadsheet_id = f.read().strip() or None
     target_date = args.date or os.getenv("CUSTOM_DATE") or format_today_header()
     # Strip any accidental wrapping quotes
     target_date = target_date.strip().strip("'\"") if target_date else format_today_header()

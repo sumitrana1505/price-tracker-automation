@@ -128,5 +128,10 @@ the Flipkart rows of the day's block blank (with a note on each Price cell). The
   fetch **only the rows whose Price is still blank** for today and leave every other cell as it is.
   You can do the same by hand: **Run workflow** with **Only fill rows whose Price is still blank** ticked.
 - A re-run never wipes a value an earlier run of the same day already wrote.
+- **Fill the blank rows from your PC** (Flipkart does not block Indian connections): double-click
+  `fill_blanks_local.bat`. It fetches only the rows whose Price is still blank today in both sheets
+  and writes them to the Google Sheet. It needs `service_account.json` (the same key as the
+  `GDRIVE_SERVICE_ACCOUNT_JSON` secret) and `sheet_id.txt` (the sheet ID) in this folder - both are
+  git-ignored. `fill_blanks_local.bat secondary` does only Secondary_Competitor.
 - If GitHub stays blocked for long, add the optional secret `FLIPKART_PROXY` (an Indian HTTP proxy,
   e.g. `http://user:pass@host:port`): every Flipkart request then goes through it.
