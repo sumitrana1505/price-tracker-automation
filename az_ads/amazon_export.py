@@ -75,6 +75,70 @@ def _open_products(page, products_url, log):
     return date_btn, export
 
 
+_MONTHS = {m.lower(): i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"], 1)}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_ORD = r"(?:st|nd|rd|th)?"
+
+
+def label_date(label: str):
+    """The calendar day an aria-label names, in any of the usual wordings, else None.
+    'Thursday, December 17, 2026' / 'Choose Thursday, December 17th, 2026' /
+    'Thursday, 17 December 2026' / 'Dec 17, 2026. Not available' / '2026-12-17'"""
+    s = (label or "").lower()
+    for rx, order in ((rf"\b{_MON}\s+(\d{{1,2}}){_ORD},?\s+(\d{{4}})\b", "mdy"),
+                      (rf"\b(\d{{1,2}}){_ORD}\s+(?:of\s+)?{_MON},?\s+(\d{{4}})\b", "dmy"),
+                      (r"\b(\d{4})-(\d{2})-(\d{2})\b", "ymd")):
+        m = re.search(rx, s)
+        if not m:
+            continue
+        try:
+            if order == "ymd":
+                return date(int(m[1]), int(m[2]), int(m[3]))
+            mon, d, y = (m[1], m[2], m[3]) if order == "mdy" else (m[2], m[1], m[3])
+            month = next(v for k, v in _MONTHS.items() if k.startswith(mon[:3]))
+            return date(int(y), month, int(d))
+        except (ValueError, StopIteration):
+            continue
+    return None
+
+
+# visible aria-labelled things inside a calendar grid (not the date-range button itself)
+_CAL_LABELS_JS = """() => Array.from(document.querySelectorAll(
+      'td[aria-label], [role=gridcell][aria-label], table [aria-label], [role=grid] [aria-label]'))
+  .filter(e => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+                 return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; })
+  .filter(e => !e.closest('[id$="dateRangeFilter:openContainer"]'))
+  .map(e => [e.getAttribute('aria-label'), e.getAttribute('aria-disabled') || ''])"""
+
+
+def _find_day_cell(page, day: date, want: str):
+    """Locate the day's cell in the open date picker, paging months as needed."""
+    labels = []
+    for _ in range(14):
+        page.wait_for_timeout(700)
+        labels = page.evaluate(_CAL_LABELS_JS)
+        dated = [(label_date(lbl), lbl, dis) for lbl, dis in labels]
+        dated = [x for x in dated if x[0]]
+        hit = next((x for x in dated if x[0] == day), None)
+        if hit:
+            _, lbl, dis = hit
+            if "not available" in lbl.lower() or dis == "true":
+                raise RuntimeError(f"Amazon's calendar does not allow {want}")
+            return page.locator(f"[aria-label={json.dumps(lbl)}]:visible").first
+        if not dated:
+            break
+        go = "previous" if min(x[0] for x in dated) > day else "next"
+        btn = page.locator(f"[aria-label*='{go} month' i]:visible, [aria-label*='{go}' i][class*='nav' i]:visible").first
+        if not btn.count():
+            break
+        btn.click(timeout=10_000)
+    sample = "; ".join(lbl for lbl, _ in labels[:4]) or "none"
+    raise RuntimeError(f"Day {want} not found in Amazon's date picker "
+                       f"({len(labels)} calendar labels seen, e.g. {sample[:160]})")
+
+
 def _set_date(page, date_btn, day: date, log):
     """Pick a single day in the date-range picker and confirm the button shows it."""
     want = f"{day:%b} {day.day}, {day.year}"                     # Nov 12, 2026
@@ -85,16 +149,7 @@ def _set_date(page, date_btn, day: date, log):
         log(f"Date range already: {shown()}")
         return
     date_btn.click()
-    # pick the day in the calendar
-    label = f"{day:%A}, {day:%B} {day.day}, {day.year}"          # Saturday, November 14, 2026
-    cell = page.locator(f"td[aria-label*='{label}']:visible").first
-    for _ in range(12):                                          # older month -> page backwards
-        page.wait_for_timeout(600)
-        if cell.count():
-            break
-        page.locator("[aria-label*='previous month']:visible").first.click(timeout=10_000)
-    if "Not available" in (cell.get_attribute("aria-label") or ""):
-        raise RuntimeError(f"Amazon's calendar does not allow {want}")
+    cell = _find_day_cell(page, day, want)
     cell.click(timeout=15_000)          # one click = start and end on the same day
     page.wait_for_timeout(700)
     page.locator("button", has_text=re.compile(r"^\s*Apply\s*$")).first.click(timeout=15_000)
