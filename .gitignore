@@ -26,6 +26,7 @@ flipkart_state.b64.txt
 fk_ads/out/
 
 # Logs and runtime artifacts
+flipkart_today.json
 *.log
 scratch/
 test_*.xlsx

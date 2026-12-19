@@ -53,6 +53,20 @@ jobs:
         run: |
           for i in 1 2 3; do python -m playwright install --with-deps chromium && break; echo "Retrying browser install..."; sleep 20; done
 
+      # Today's good Flipkart readings, passed on from run to run: if Flipkart refuses a later
+      # run, it uses the values read earlier the same day instead of leaving blanks.
+      - name: Today's date (IST)
+        id: today
+        run: echo "date=$(TZ=Asia/Kolkata date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Get today's earlier Flipkart readings
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        with:
+          path: flipkart_today.json
+          key: flipkart-secondary-${{ steps.today.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: flipkart-secondary-${{ steps.today.outputs.date }}-
+
       - name: Execute Secondary Competitor Brain
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
@@ -62,9 +76,18 @@ jobs:
           TEST_LIMIT: ${{ github.event.inputs.test_limit }}
           ONLY_MISSING: ${{ (github.event_name == 'schedule' && github.event.schedule != '30 3 * * *') || github.event.inputs.only_missing == 'true' }}
           FLIPKART_PROXY: ${{ secrets.FLIPKART_PROXY }}
+          FLIPKART_SAVED: flipkart_today.json
           TARGET_SHEET: 'Secondary_Competitor'
         run: |
           python price_tracker_engine.py
+
+      - name: Keep today's Flipkart readings for later runs
+        if: ${{ !cancelled() && hashFiles('flipkart_today.json') != '' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: flipkart_today.json
+          key: flipkart-secondary-${{ steps.today.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Commit and Push Updated Tracker to Repo (Backup)
         run: |

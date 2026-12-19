@@ -11,7 +11,8 @@ import random
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple, List, Dict, Any, Union
 
 from bs4 import BeautifulSoup
@@ -148,6 +149,10 @@ class FlipkartScraper:
         self._disabled: Dict[str, str] = {}                  # method -> why it was switched off
         self._dl_session = None
         self._pw = self._browser = self._page = None
+        # FLIPKART_SAVED (optional file path): today's good readings are kept there, so a later
+        # run of the same day can still use them when Flipkart refuses it (see prefetch).
+        self.saved_path = os.getenv("FLIPKART_SAVED", "").strip() or None
+        self.from_saved: Dict[str, str] = {}                 # url -> time (IST) it was read today
         self._new_session()
 
     def _new_session(self):
@@ -256,10 +261,56 @@ class FlipkartScraper:
             return data
         return self._scrape_live(url, model)
 
+    # ---- today's good readings, kept between runs of the same day
+
+    @staticmethod
+    def _now_ist() -> datetime:
+        return datetime.now(timezone(timedelta(hours=5, minutes=30)))
+
+    def _load_saved(self) -> Dict[str, Any]:
+        """{clean url: {"at": "14:20", "data": {...}}} read earlier today; {} if none."""
+        if not self.saved_path or not os.path.exists(self.saved_path):
+            return {}
+        try:
+            with open(self.saved_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            if saved.get("date") == f"{self._now_ist():%Y-%m-%d}":     # never another day's price
+                return dict(saved["items"])
+        except Exception as e:
+            logger.warning(f"[Flipkart] Could not read {self.saved_path}: {e}")
+        return {}
+
+    def _use_and_save(self, urls: List[str]) -> None:
+        """Products refused now get the reading from earlier today, if there is one; then every
+        good reading of this run is added to the saved ones."""
+        if not self.saved_path:
+            return
+        items = self._load_saved()
+        now = f"{self._now_ist():%H:%M}"
+        for u in urls:
+            key, data = self._clean_url(u), self._cache[u]
+            if not data.fetch_error:
+                items[key] = {"at": now, "data": asdict(data)}
+            elif key in items:
+                try:
+                    self._cache[u] = ProductScrapedData(**{**items[key]["data"], "url": u})
+                    self.from_saved[u] = items[key]["at"]
+                except (KeyError, TypeError) as e:
+                    logger.warning(f"[Flipkart] Unusable saved reading for {key}: {e}")
+        try:
+            with open(self.saved_path, "w", encoding="utf-8") as f:
+                json.dump({"date": f"{self._now_ist():%Y-%m-%d}", "items": items}, f, ensure_ascii=False)
+        except OSError as e:
+            logger.warning(f"[Flipkart] Could not write {self.saved_path}: {e}")
+        if self.from_saved:
+            logger.warning(f"[Flipkart] {len(self.from_saved)} products refused now: "
+                           f"using their readings from earlier today.")
+
     def prefetch(self, urls: List[str]) -> None:
         """
         Fetches all given Flipkart links up front, one by one, once each, and keeps the results
-        for scrape(). A product that comes back with any error is not checked again.
+        for scrape(). A product that comes back with any error is not checked again; if an
+        earlier run of the same day did read it, that reading is used.
         """
         todo = [u for u in dict.fromkeys(urls) if u and u not in self._cache]
         if not todo:
@@ -275,6 +326,7 @@ class FlipkartScraper:
         ok = sum(1 for u in todo if not self._cache[u].fetch_error)
         logger.info(f"[Flipkart] Fetched {ok} of {len(todo)} products in {time.time() - t0:.0f}s "
                     f"({self.method_summary()})")
+        self._use_and_save(todo)
 
     def failure_report(self, urls: List[str]) -> Tuple[int, int, Dict[str, int]]:
         """(products, not fetched, {reason: count}) for the given links."""
@@ -553,6 +605,13 @@ def report_flipkart_failures(fk: "FlipkartScraper", urls: List[str], sheet_title
     box on the GitHub run page. Returns True when none of them could be fetched.
     """
     total, failed, reasons = fk.failure_report(urls)
+    if fk.from_saved:
+        times = sorted(fk.from_saved.values())
+        text = (f"[{sheet_title}] Flipkart refused {len(fk.from_saved)} of {total} products in this run; "
+                f"their values are the ones read earlier today ({times[0]}-{times[-1]} IST).")
+        logger.warning(text)
+        if os.getenv("GITHUB_ACTIONS"):
+            print(f"::warning title=Flipkart values from earlier today::{text}", flush=True)
     if not total or not failed:
         return False
     why = ", ".join(f"{k} x{v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
