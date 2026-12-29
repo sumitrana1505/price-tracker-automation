@@ -1,15 +1,17 @@
 """
 FK In_Stock Rate - Flipkart delivery availability of our models, pincode by pincode.
 
-For every city/pincode a separate browser session sets the delivery location the way a
-shopper does (product page -> "Select delivery location" -> type the pincode -> pick the
-suggestion -> Confirm). Flipkart keeps that pincode for the session, so every product page
+For every city/pincode a separate browser session sets the delivery location through
+Flipkart's own location service (fallback: the page's location sheet and map, the way a
+shopper does it). Flipkart keeps that pincode for the session, so every product page
 opened afterwards shows the delivery answer for it:
     "Delivery by Tomorrow, 7 PM"          -> Yes
     "Not deliverable at your location"    -> No
     "Notify Me" button / sold out         -> No
-Anything else (refused page, pincode not applied, page did not load) is "Check": it is
-written as No in the sheet - same as AZ_Stock.py - and listed in the run summary.
+Anything else (refused page, pincode not applied, page did not load) is checked again in a new
+session. What still has no answer is written as "Check" (never as a false No) and listed in the
+run summary. When most checks have no answer (Flipkart refuses the machine) nothing is written
+and the run fails.
 
 Cities, pincodes and the model list come from the 'Stock_availability-FK' tab itself:
 row 1 = city names, row 2 = pincodes (from column D), models + links = the latest day block
@@ -17,7 +19,7 @@ row 1 = city names, row 2 = pincodes (from column D), models + links = the lates
 'FlipKart' sheet of ourmodels_pincode.xlsx is used instead and results are saved there.
 
 Each run appends one day block to 'Stock_availability-FK' (or overwrites today's block):
-    model rows    : Date | link | Model | Yes/No per pincode | =COUNTIF(..,"Yes")/<pincodes>
+    model rows    : Date | link | Model | Yes/No/Check per pincode | =COUNTIF(..,"Yes")/<pincodes>
     group row     : '<group label>' + rate of the group
     FK TOTAL      : on the 3rd row of the last group, rate of all models
 and a blue separator row before it, like the existing blocks.
@@ -58,6 +60,8 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapi
 
 MAX_PARALLEL_CITIES = 4       # browser sessions at the same time (one per pincode)
 LOCATION_TRIES = 3            # attempts to set the delivery pincode for a session
+RECHECK_ROUNDS = 2            # extra rounds, in new sessions, for checks without an answer
+MAX_CHECK_SHARE = 0.5         # more unanswered checks than this: write nothing, fail the run
 PAGE_TIMEOUT = 45000
 FIRST_CITY_COL = 4            # column D
 BLUE = {"red": 74 / 255, "green": 134 / 255, "blue": 232 / 255}     # separator row (#4A86E8)
@@ -171,9 +175,58 @@ REFUSED = re.compile(r"access denied|are you a human|captcha|unusual traffic|"
 ERROR_PAGE = re.compile(r"^\s*Something went wrong!?\s*$", re.I)   # Flipkart's "E002 ... Retry" page
 
 
+#  Flipkart's location service. A session belongs to one of the two hosts; the other answers 406.
+LOCATION_HOSTS = ("1.rome.api.flipkart.com", "2.rome.api.flipkart.com")
+LOCATION_USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/70.0.3538.77 Safari/537.36 "
+                       "FKUA/website/41/website/Desktop")
+LOCATION_JS = """async ([host, payload, userAgent]) => {
+  try {
+    const r = await fetch(`https://${host}/api/4/location/update`, {
+      method: 'POST', credentials: 'include',
+      headers: {'content-type': 'application/json', 'flipkart_secure': 'true', 'x-user-agent': userAgent},
+      body: JSON.stringify(payload)});
+    return [r.status, await r.text()];
+  } catch (e) { return [0, String(e)]; }
+}"""
+#  The service wants coordinates: city centre by the first 3 digits of the pincode
+COORDS = {
+    "110": (28.6139, 77.2090), "122": (28.4595, 77.0266), "160": (30.7333, 76.7794),
+    "226": (26.8467, 80.9462), "302": (26.9124, 75.7873), "380": (23.0225, 72.5714),
+    "400": (19.0760, 72.8777), "411": (18.5204, 73.8567), "452": (22.7196, 75.8577),
+    "453": (22.7196, 75.8577), "492": (21.2514, 81.6296), "500": (17.3850, 78.4867),
+    "520": (16.5062, 80.6480), "560": (12.9716, 77.5946), "600": (13.0827, 80.2707),
+    "462": (23.2599, 77.4126), "580": (15.3647, 75.1240), "635": (12.7409, 77.8253),
+    "641": (11.0168, 76.9558), "682": (9.9312, 76.2673), "700": (22.5726, 88.3639), "751": (20.2961, 85.8245),
+    "781": (26.1445, 91.7362), "800": (25.5941, 85.1376), "834": (23.3441, 85.3096),
+}
+DEFAULT_COORDS = (19.0760, 72.8777)
+
+
+def delivery_section(body: str) -> str:
+    """Text of the delivery block, up to the seller line (a long address can fill 400+ characters)."""
+    m = re.search(r"Delivery details|Delivery & installation details", body)
+    if not m:
+        return ""
+    section = body[m.start():m.start() + 1200]
+    end = section.find("Seller:")
+    return section[:end] if end > 0 else section[:900]
+
+
 def page_pincode(page) -> Optional[str]:
+    """Pincode the page is using: the one in its delivery section, else the session's."""
     try:
-        return page.evaluate("localStorage.getItem('mypin')")
+        section = delivery_section(page.inner_text("body"))
+        if "location not set" in section.lower():
+            return None
+        m = re.search(r"\b[1-9]\d{5}\b", section)
+        if m:
+            return m.group(0)
+        return page.evaluate("""() => {
+          let pc = null;
+          try { pc = JSON.parse(sessionStorage.getItem('nc') || '{}').meta.pc; } catch (e) {}
+          return String(pc || localStorage.getItem('mypin') || '') || null;
+        }""")
     except Exception:
         return None
 
@@ -203,9 +256,24 @@ def open_product(page, url: str) -> Optional[str]:
     return None
 
 
-def set_location(page, pincode: str, urls: List[str]) -> bool:
-    """Set the session's delivery pincode through the page's own location sheet, starting
-    from the first product page that works (a page can be Flipkart's error page)."""
+def set_location_by_service(page, city: str, pincode: str) -> str:
+    """Send the pincode to Flipkart's location service. '' = accepted, else what went wrong."""
+    lat, lng = COORDS.get(pincode[:3], DEFAULT_COORDS)
+    payload = {"geoLocation": {"latitude": lat, "longitude": lng},
+               "addressInfo": {"addressLine1": pincode, "city": city, "state": "", "pincode": pincode},
+               "redirectionUrl": "", "marketplace": "FLIPKART"}
+    answers = []
+    for host in LOCATION_HOSTS:
+        status, text = page.evaluate(LOCATION_JS, [host, payload, LOCATION_USER_AGENT])
+        if status == 200:
+            return ""
+        answers.append(f"HTTP {status}" if status else text[:60])
+    return "location service: " + ", ".join(answers)
+
+
+def set_location(page, city: str, pincode: str, urls: List[str]) -> bool:
+    """Set the session's delivery pincode, starting from the first product page that works (a page
+    can be Flipkart's error page): location service first, then the page's own location sheet."""
     url = urls[0]
     for attempt in range(1, LOCATION_TRIES + 1):
         step = "open product page"
@@ -220,6 +288,15 @@ def set_location(page, pincode: str, urls: List[str]) -> bool:
                 log(f"  [{pincode}] location attempt {attempt}: no product page usable ({problem})")
                 page.wait_for_timeout(5000 * attempt)
                 continue
+            step = "location service"
+            refused = set_location_by_service(page, city, pincode)
+            if not refused:
+                open_product(page, url)
+                shown = page_pincode(page)
+                if shown == pincode:
+                    return True
+                refused = f"accepted, but the page shows {shown or 'no pincode'}"
+            log(f"  [{pincode}] location attempt {attempt}: {refused} - trying the location sheet")
             step = "find 'Select delivery location'"
             link = page.get_by_text(re.compile(r"^\s*(Select delivery location|Change)\s*$")).first
             link.wait_for(state="attached", timeout=15000)
@@ -283,8 +360,7 @@ def check_product(page, url: str, pincode: str) -> str:
         body = page.inner_text("body")
         if REFUSED.search(body[:3000]):
             return "refused by Flipkart (robot check page)"
-        start = next((m.start() for m in re.finditer(r"Delivery details|Delivery & installation details", body)), -1)
-        section = body[start:start + 400] if start >= 0 else ""
+        section = delivery_section(body)
         if NOT_DELIVERABLE.search(section):
             return "No"
         if re.search(r"\bdelivery by\b", section, re.I):
@@ -298,15 +374,16 @@ def check_product(page, url: str, pincode: str) -> str:
         return f"page failed: {str(e).splitlines()[0][:80]}"
 
 
-def crawl_city(city: str, pincode: str, products: List[Product], results: Dict, total: int,
-               counter: List[int]) -> None:
+def crawl_city(city: str, pincode: str, products: List[Product], location_urls: List[str],
+               results: Dict, total: int, counter: List[int]) -> None:
+    """Check `products` at one pincode. `location_urls`: product pages usable to set the pincode."""
     t0 = time.time()
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not HEADED)
         context = browser.new_context(locale="en-IN", timezone_id="Asia/Kolkata",
                                       viewport={"width": 1366, "height": 900})
         page = context.new_page()
-        ok = set_location(page, pincode, [p.url for p in products])
+        ok = set_location(page, city, pincode, location_urls)
         log(f"[{city}] pincode {pincode} {'set' if ok else 'COULD NOT be set'} ({time.time() - t0:.0f}s)")
         for prod in products:
             t1 = time.time()
@@ -321,8 +398,21 @@ def crawl_city(city: str, pincode: str, products: List[Product], results: Dict, 
     log(f"[{city}] done in {time.time() - t0:.0f}s")
 
 
-def sheet_value(res: str) -> str:
+def sheet_value(res: Optional[str]) -> str:
     return res if res in ("Yes", "No") else "Check"
+
+
+def run_checks(jobs: List[Tuple[str, str, List[Product]]], location_urls: List[str], results: Dict,
+               workers: int) -> None:
+    """Check each (city, pincode, products) job in its own browser session."""
+    total, counter = sum(len(prods) for _, _, prods in jobs), [0]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(crawl_city, c, pin, prods, location_urls, results, total, counter): c for c, pin, prods in jobs}
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as e:
+                log(f"[{futs[fut]}] crashed: {e}")
 
 
 # --------------------------------------------------------------------------- sheet block
@@ -345,7 +435,7 @@ def build_block(start_row: int, date_str: str, products: List[Product], cities: 
     for gi, (label, prods) in enumerate(groups):
         g_first = r
         for pi, p in enumerate(prods):
-            vals = ["Yes" if results.get((p.model, pin)) == "Yes" else "No" for _, pin in cities]
+            vals = [sheet_value(results.get((p.model, pin))) for _, pin in cities]
             row = [date_str, p.url, p.model] + vals + [f'=COUNTIF({first}{r}:{last_city}{r},"Yes")/{n}', "", ""]
             if gi == len(groups) - 1 and pi == min(2, len(prods) - 1):
                 row[rate_idx + 1] = "FK TOTAL"
@@ -467,15 +557,21 @@ def main() -> None:
         log(f"   - {city}: {pin}")
 
     results: Dict[Tuple[str, str], str] = {}
-    counter = [0]
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_CITIES) as ex:
-        futs = {ex.submit(crawl_city, c, pin, products, results, total, counter): c for c, pin in cities}
-        for fut in as_completed(futs):
-            try:
-                fut.result()
-            except Exception as e:
-                log(f"[{futs[fut]}] crashed: {e}")
+    run_checks([(c, pin, products) for c, pin in cities], [p.url for p in products], results,
+               MAX_PARALLEL_CITIES)
+    for rnd in range(1, RECHECK_ROUNDS + 1):
+        # a model without an answer at every pincode has a dead link: checking again does not help
+        alive = [p for p in products
+                 if any(sheet_value(results.get((p.model, pin))) != "Check" for _, pin in cities)] or products
+        jobs = [(c, pin, [p for p in alive if sheet_value(results.get((p.model, pin))) == "Check"])
+                for c, pin in cities]
+        jobs = [j for j in jobs if j[2]]
+        if not jobs:
+            break
+        log(f"Recheck round {rnd}: {sum(len(j[2]) for j in jobs)} checks without an answer in {len(jobs)} pincodes")
+        time.sleep(20 * rnd)
+        run_checks(jobs, [p.url for p in alive], results, 2)
     elapsed = time.time() - t0
 
     counts = {"Yes": 0, "No": 0, "Check": 0}
@@ -485,7 +581,7 @@ def main() -> None:
     problems = sorted({r[:70] for r in results.values() if sheet_value(r) == "Check"})
     log("=" * 60)
     log(f"Done in {elapsed / 60:.1f} min | Yes={counts['Yes']} No={counts['No']} Check={counts['Check']} "
-        f"of {total} checks (Check is written as No)")
+        f"of {total} checks (Check = no answer, not counted as Yes)")
     for p in problems[:10]:
         log(f"   Check reason: {p}")
     if total:
@@ -496,6 +592,9 @@ def main() -> None:
         if problems:
             print(f"::warning title=Check reasons::{' | '.join(problems[:8])}")
 
+    if counts["Check"] > total * MAX_CHECK_SHARE:
+        raise SystemExit(f"{counts['Check']} of {total} checks have no answer - Flipkart is probably refusing "
+                         f"this machine. Nothing was written.")
     if DRY_RUN:
         log("DRY_RUN: nothing written.")
         return
