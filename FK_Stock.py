@@ -14,7 +14,8 @@ run summary. When most checks have no answer (Flipkart refuses the machine) noth
 and the run fails.
 
 Cities, pincodes and the model list come from the 'Stock_availability-FK' tab itself:
-row 1 = city names, row 2 = pincodes (from column D), models + links = the latest day block
+the pincode row (from column D; normally row 2, the lowest one counts) with the city names above
+it, so changing a pincode there is enough. Models + links = the latest day block
 (groups closed by the 'FK - Coocaa' / 'FK - Philips' rows). Without Google credentials the
 'FlipKart' sheet of ourmodels_pincode.xlsx is used instead and results are saved there.
 
@@ -109,35 +110,47 @@ def get_gspread_client():
 
 
 def layout_from_sheet(values: List[List[str]]) -> Tuple[List[Tuple[str, str]], List[Product]]:
-    """Cities (row 1/2 from column D) and the models of the latest block, with their groups."""
-    row1 = values[0] if values else []
-    row2 = values[1] if len(values) > 1 else []
-    cities = []
-    for c in range(FIRST_CITY_COL - 1, len(row2)):
-        pin = str(row2[c]).strip()
-        if not re.fullmatch(r"\d{6}", pin):
-            break
-        name = str(row1[c]).strip() if c < len(row1) else ""
-        cities.append((name or pin, pin))
-    n = len(cities)
-    label_idx = FIRST_CITY_COL - 1 + n - 2         # 'FK - Coocaa' sits in the 2nd-last pincode column
-
+    """Cities (pincode row and the names above it, from column D) and the models of the latest
+    block, with their groups."""
     def cell(r, c):
-        return str(values[r][c]).strip() if r < len(values) and c < len(values[r]) else ""
+        return str(values[r][c]).strip() if 0 <= r < len(values) and c < len(values[r]) else ""
+
+    def pincode(r, c):
+        text = re.sub(r"\s|\.0$", "", cell(r, c))            # "800 001" / "800001.0" are fine
+        return text if re.fullmatch(r"[1-9]\d{5}", text) else ""
+
+    first = FIRST_CITY_COL - 1
+    header = max((r for r in range(len(values))
+                  if sum(bool(pincode(r, c)) for c in range(first, len(values[r]))) >= 2), default=None)
+    if header is None:
+        raise ValueError(f"No pincode row found in '{WS_NAME}' (6-digit pincodes from column D)")
+    last = max(c for c in range(first, len(values[header])) if pincode(header, c))
+    bad = [f"{col_letter(c + 1)}{header + 1} = '{cell(header, c)}'"
+           for c in range(first, last + 1) if not pincode(header, c)]
+    if bad:
+        raise ValueError(f"Not a 6-digit pincode in '{WS_NAME}': {', '.join(bad)}")
+    cities = [(cell(header - 1, c) or pincode(header, c), pincode(header, c)) for c in range(first, last + 1)]
+    pins = [pin for _, pin in cities]
+    double = sorted({pin for pin in pins if pins.count(pin) > 1})
+    if double:
+        log(f"[GSheet] Note: pincode used for more than one city: {', '.join(double)}")
+
+    def group_label(r):                                      # 'FK - Coocaa', in whichever column it is
+        return next((str(v).strip() for v in values[r] if str(v).strip().startswith("FK - ")), "")
 
     # the latest block ends with the last group row; it starts after the last empty row above it
-    last_group = max((r for r in range(2, len(values)) if cell(r, label_idx).startswith("FK - ")),
-                     default=None)
+    last_group = max((r for r in range(len(values)) if group_label(r)), default=None)
     if last_group is None:
         raise ValueError(f"No 'FK - ...' group row found in '{WS_NAME}' - cannot tell the model list")
     start = last_group
-    while start - 1 >= 2 and any(cell(start - 1, c) for c in range(len(values[start - 1]))):
+    top = header + 1 if header < last_group else 0
+    while start - 1 >= top and any(cell(start - 1, c) for c in range(len(values[start - 1]))):
         start -= 1
 
     products, pending = [], []
     for r in range(start, last_group + 1):
-        label = cell(r, label_idx)
-        if label.startswith("FK - "):
+        label = group_label(r)
+        if label:
             products += [Product(m, u, label) for m, u in pending]
             pending = []
         elif cell(r, 2) and cell(r, 1).startswith("http"):
