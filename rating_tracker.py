@@ -117,7 +117,9 @@ def fetch_ratings(products: List[Dict[str, Any]]) -> Dict[int, float]:
 
     ratings: Dict[int, float] = {}
 
-    # ---- Amazon: all products concurrently (one mobile page each, no pincode needed for ratings)
+    FAILURES.clear()
+
+    # ---- Amazon: one mobile page per product, one by one; refused products are retried after a pause
     amazon = {}
     for p in products:
         if channel_of(p["link"]) == "amazon":
@@ -126,23 +128,25 @@ def fetch_ratings(products: List[Dict[str, Any]]) -> Dict[int, float]:
                 amazon[p["row"]] = m.group(1)
             else:
                 logger.warning(f"  Row {p['row']} | {p['model']}: no ASIN in Amazon link")
+                FAILURES[p["row"]] = "no ASIN in the link"
     if amazon:
         logger.info(f"[Amazon] Fetching ratings for {len(set(amazon.values()))} products...")
         try:
             res = amazon_mobile.fetch_ratings(list(amazon.values()), log=logger.info)
         except Exception as e:
             logger.error(f"[Amazon] Rating fetch failed: {e}")
-            res = {}
+            res = {a: {"error": type(e).__name__} for a in amazon.values()}
         for row, asin in amazon.items():
             r = clean_rating((res.get(asin) or {}).get("rating"))
             if r is not None:
                 ratings[row] = r
+            else:
+                FAILURES[row] = (res.get(asin) or {}).get("error") or "not fetched"
 
     # ---- Flipkart: one by one (the scraper adds its own polite delay)
     # Products that fail are tried again in up to two more rounds, each after a pause and
     # with a fresh scraper: a refusal by Flipkart is often temporary.
     flipkart = [p for p in products if channel_of(p["link"]) == "flipkart"]
-    FAILURES.clear()
     todo = flipkart
     for round_no in range(1, FLIPKART_ROUNDS + 1):
         if not todo:

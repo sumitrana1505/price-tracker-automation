@@ -78,6 +78,10 @@ MAX_LOCATION_TRIES = 6  # per pincode, how often we try to (re)set the delivery 
 NCEMI_RETRIES = 3       # tries per product for the "EMI options" popup (Max NCEMI)
 NCEMI_LATE_TRIES = 3    # tries per product in the slow second pass for popups that failed
 NCEMI_LATE_CONCURRENCY = 2
+RATING_DELAY = (2.0, 4.0)  # fetch_ratings: seconds between two product pages
+RATING_ROUNDS = 4          # fetch_ratings: first try + 3 retry rounds for refused products
+RATING_ROUND_PAUSE = 45    # fetch_ratings: seconds before round 2 (x2 before round 3, x3 before 4)
+RATING_MAX_REFUSED = 6     # fetch_ratings: refusals in a row that end a round early
 
 
 # --------------------------------------------------------------------------- helpers
@@ -759,44 +763,71 @@ def fetch_many(asins, concurrency=CONCURRENCY, log=print):
     return run_async(_fetch_many(asins, concurrency, log))
 
 
-async def _fetch_ratings(asins, concurrency, log):
-    f = Fetcher(concurrency)
-    session = AsyncSession(impersonate=IMPERSONATE, headers=HEADERS, max_clients=concurrency)
-    out, done = {}, 0
-
-    async def work(asin):
-        nonlocal done
-        res = {"rating": None, "reviews": None, "error": None}
+async def _fetch_ratings(asins, log):
+    """One page at a time. Asking for all products at once makes Amazon answer many of them
+    with its robot-check page (30 Dec 2026: 13 of 20 ratings blank), so refused products are
+    left alone for a while and asked for again in a later round."""
+    out = {a: {"rating": None, "reviews": None, "error": "not tried"} for a in asins}
+    todo = list(asins)
+    for round_no in range(1, RATING_ROUNDS + 1):
+        if round_no > 1:
+            pause = RATING_ROUND_PAUSE * (round_no - 1)
+            if log:
+                log(f"[Amazon] Round {round_no}: retrying {len(todo)} products after {pause}s...")
+            await asyncio.sleep(pause)
+        retry, refused_in_a_row = [], 0
+        session = AsyncSession(impersonate=IMPERSONATE, headers=HEADERS)
         try:
-            d = parse_product(await f._get(session, f"{BASE}/gp/aw/d/{asin}?th=1&psc=1"), "-")
-            res["rating"], res["reviews"] = d["rating"], d["reviews"]
-            if d["rating"] is None:
-                res["error"] = "no rating on page"
-        except NotFound:
-            res["error"] = "page not found"
-        except Exception as e:
-            res["error"] = f"{type(e).__name__}: {e}"[:80]
-        done += 1
-        if log:
-            log(f"[Amazon {done}/{len(asins)}] {asin} rating={res['rating']} ({res['reviews']})"
-                + (f" | {res['error']}" if res["error"] else ""))
-        out[asin] = res
-
-    try:
-        await asyncio.gather(*(work(a) for a in asins))
-    finally:
-        await session.close()
+            for i, asin in enumerate(todo, start=1):
+                if refused_in_a_row >= RATING_MAX_REFUSED:
+                    # Amazon is refusing everything: asking on only prolongs it
+                    if log:
+                        log(f"[Amazon] {refused_in_a_row} refusals in a row - ending round {round_no}")
+                    retry += todo[i - 1:]
+                    break
+                if i > 1:
+                    await asyncio.sleep(random.uniform(*RATING_DELAY))
+                res = {"rating": None, "reviews": None, "error": None}
+                again = False
+                try:
+                    r = await session.get(f"{BASE}/gp/aw/d/{asin}?th=1&psc=1", timeout=TIMEOUT)
+                    if r.status_code == 404:
+                        res["error"] = "page not found"
+                    elif r.status_code != 200:
+                        res["error"], again = f"HTTP {r.status_code}", True
+                    elif BLOCK_PAT.search(r.text[:20000]):
+                        res["error"], again = "Amazon robot check", True
+                    else:
+                        d = parse_product(r.text, "-")
+                        res["rating"], res["reviews"] = d["rating"], d["reviews"]
+                        if d["rating"] is None:
+                            res["error"] = "no rating on page"
+                            again = not d["title"]          # an incomplete page, not an unrated product
+                except Exception as e:                      # timeout, connection reset ...
+                    res["error"], again = type(e).__name__, True
+                refused_in_a_row = refused_in_a_row + 1 if again else 0
+                if again:
+                    retry.append(asin)
+                out[asin] = res
+                if log:
+                    log(f"[Amazon {i}/{len(todo)}] {asin} rating={res['rating']} ({res['reviews']})"
+                        + (f" | {res['error']}" if res["error"] else ""))
+        finally:
+            await session.close()
+        todo = retry
+        if not todo:
+            break
     return out
 
 
-def fetch_ratings(asins, concurrency=CONCURRENCY, log=print):
+def fetch_ratings(asins, log=print):
     """Star rating + rating count for many ASINs. One page per product and no pincode
     handling (ratings do not depend on the delivery location).
     Returns {asin: {'rating', 'reviews', 'error'}}."""
     asins = list(dict.fromkeys(a for a in asins if a))
     if not asins:
         return {}
-    return run_async(_fetch_ratings(asins, concurrency, log))
+    return run_async(_fetch_ratings(asins, log))
 
 
 if __name__ == "__main__":
