@@ -547,7 +547,10 @@ class FlipkartScraper:
 
 
 FLIPKART_EMI_CARDS_SHOWN = 12     # the product page draws only the first 12 "EMI offers" cards
-FLIPKART_NCEMI_SKIP_BANKS: Tuple[str, ...] = ()   # bank codes not counted (e.g. "BAJAJFINSERV")
+# Banks whose No Cost EMI is not counted in Max NCEMI (both competitor sheets): Bajaj Finance.
+# Matched on the card's bank code (contentTitle "BAJAJFINSERV_...") or on its shown name.
+FLIPKART_NCEMI_SKIP_BANKS: Tuple[str, ...] = ("BAJAJFINSERV",)
+FLIPKART_NCEMI_SKIP_NAMES: Tuple[str, ...] = ("bajaj",)
 
 
 def flipkart_max_ncemi(slots: List[Dict[str, Any]],
@@ -557,15 +560,23 @@ def flipkart_max_ncemi(slots: List[Dict[str, Any]],
     offers widget (ATLAS_NEP_V2) - never from "Similar products", which carry their own
     "with No Cost EMI offer" labels.
 
-    Looks where a person would: the EMI panel's header ("₹8,540 x 6m" + "... No Cost EMI") and
-    the "EMI offers" cards the page shows, one per bank, e.g. "₹8,540/m (6 months)" +
-    "Credit Card • No Cost EMI". Cards without "No Cost EMI" (plain EMI with a discount) and other
-    sections (Bank offers, Instant loan offers, Exchange) are not counted.
+    Looks where a person would: the "EMI offers" cards the page shows, one per bank, e.g.
+    "₹8,540/m (6 months)" + "Credit Card • No Cost EMI". Cards without "No Cost EMI" (plain EMI
+    with a discount), cards of the skipped banks (Bajaj Finance) and other sections (Bank
+    offers, Instant loan offers, Exchange) are not counted.
+    The EMI panel's header ("₹8,540 x 6m" + "... No Cost EMI") does not say which bank it is,
+    so it is only used when the page shows no EMI offer cards at all.
     Returns 0 when nothing is No Cost EMI, None when the page has no offers widget at all.
     """
-    skip = tuple(b.upper() for b in (FLIPKART_NCEMI_SKIP_BANKS if skip_banks is None else skip_banks))
+    if skip_banks is None:
+        skip, skip_names = FLIPKART_NCEMI_SKIP_BANKS, FLIPKART_NCEMI_SKIP_NAMES
+    else:
+        skip, skip_names = skip_banks, ()
+    skip = tuple(b.upper() for b in skip)
     found = False
+    cards_seen = False
     best = 0
+    header_best = 0
     for slot in slots:
         w = (slot.get('slotData') or {}).get('widget') or {}
         if w.get('type') != 'ATLAS_NEP_V2':
@@ -577,12 +588,13 @@ def flipkart_max_ncemi(slots: List[Dict[str, Any]],
             if 'no cost emi' in head.lower():
                 m = re.search(r'x\s*(\d+)\s*m\b', head, re.I)
                 if m:
-                    best = max(best, int(m.group(1)))
+                    header_best = max(header_best, int(m.group(1)))
             for section in v.get('offerSummariesRC') or []:
                 tr = section.get('tracking') or {}
                 if not (tr.get('metaInfoLabelKey') == 'EMI offers' or tr.get('contentType') == 'OfferDetails:PBO_EMI'):
                     continue
                 cards = ((section.get('value') or {}).get('bankOfferGrid') or [])[:FLIPKART_EMI_CARDS_SHOWN]
+                cards_seen = cards_seen or bool(cards)
                 for card in cards:
                     cv = card.get('value') or {}
                     ct = card.get('tracking') or {}
@@ -591,11 +603,14 @@ def flipkart_max_ncemi(slots: List[Dict[str, Any]],
                     if 'no cost emi' not in f"{sub} {ct.get('contentTitle') or ''}".lower():
                         continue
                     bank = str(ct.get('contentTitle') or '').split('_')[0].upper()
-                    if bank in skip:
+                    name = str(cv.get('offerTitle') or '').lower()
+                    if bank in skip or any(n in name for n in skip_names):
                         continue
                     m = re.search(r'(\d+)\s*months?', f"{cv.get('tenure') or ''} {ct.get('metaInfoLabelValue') or ''}", re.I)
                     if m:
                         best = max(best, int(m.group(1)))
+    if found and not cards_seen:
+        best = header_best
     return best if found else None
 
 
